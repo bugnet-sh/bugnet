@@ -3382,10 +3382,12 @@ describe("the order's status read before pay", () => {
         const read = new Promise<void>((resolve) => {
             reading = resolve;
         });
+        let first = "";
         const pay = devPay(gw.payments, payer, {
-            read: async (_id: string, signal: AbortSignal) => {
+            read: async (id: string, signal: AbortSignal) => {
                 reads += 1;
                 if (reads === 1) {
+                    first = id;
                     reading();
                     await new Promise((_, reject) => {
                         signal.addEventListener("abort", () => reject(signal.reason), {
@@ -3408,8 +3410,93 @@ describe("the order's status read before pay", () => {
         await expect(call).rejects.toThrow();
         const started = Date.now();
         const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect(again.isError).not.toBe(true);
         expect(Date.now() - started).toBeLessThan(5_000);
-        expect(payer.calls).toHaveLength(1);
+        // The cancelled call's order stays on its link, so the retry gets it and pay never runs
+        expect(JSON.stringify(again)).toContain(pay.orders.step(first)!.payUrl);
+        expect(payer.calls).toEqual([]);
+    });
+
+    it("pays an order once when two calls name it during its page read", async () => {
+        const gw = await gateway(requirePayments());
+        // A bridge with no wallet opens the order, as one before a restart did
+        const free = await bridge({ gateway: gw.url, deps: { pay: devPay(gw.payments, null) } });
+        const args = startArgs(await quoteId(free.client));
+        const step = await free.client.callTool({ name: "bugnet_start", arguments: args });
+        const { orderId, claim } = step.structuredContent as { orderId: string; claim: string };
+        const payer = payingPayer(gw.payments, { delayMs: 50 });
+        let release = () => {};
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        let reads = 0;
+        const pay = devPay(gw.payments, payer, {
+            read: async () => {
+                reads += 1;
+                if (reads === 1) {
+                    reading();
+                    await blocked;
+                }
+                return { state: "unpaid", expiresAt: Date.now() + 15 * 60_000, now: Date.now() };
+            },
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay } });
+        const named = { ...args, orderId, claim };
+        const first = b.client.callTool({ name: "bugnet_start", arguments: named });
+        await read;
+        const second = b.client.callTool({ name: "bugnet_start", arguments: named });
+        await new Promise((r) => setTimeout(r, 50));
+        release();
+        const [one, two] = await Promise.all([first, second]);
+        expect(payer.calls.map((c) => c.step.orderId)).toEqual([orderId]);
+        expect((one.structuredContent as { handle: string }).handle).toBe(testHandle);
+        expect((two.structuredContent as { handle: string }).handle).toBe(testHandle);
+    });
+
+    it("keeps a cancelled call's order on its link, so neither its waiter nor a named call pays it", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments);
+        let first = "";
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        const pay = devPay(gw.payments, payer, {
+            read: async (id: string, signal: AbortSignal) => {
+                if (first === "") {
+                    first = id;
+                    reading();
+                    await new Promise((_, reject) => {
+                        signal.addEventListener("abort", () => reject(signal.reason), {
+                            once: true,
+                        });
+                    });
+                }
+                return { state: "unpaid", expiresAt: Date.now() + 15 * 60_000, now: Date.now() };
+            },
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay } });
+        const args = startArgs(await quoteId(b.client));
+        const cancel = new AbortController();
+        const call = b.client.callTool(
+            { name: "bugnet_start", arguments: args },
+            { signal: cancel.signal },
+        );
+        await read;
+        const waiter = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await new Promise((r) => setTimeout(r, 50));
+        cancel.abort();
+        await expect(call).rejects.toThrow();
+        const step = pay.orders.step(first)!;
+        expect(JSON.stringify(await waiter)).toContain(step.payUrl);
+        const named = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...args, orderId: step.orderId, claim: step.claim },
+        });
+        expect(JSON.stringify(named)).toContain(step.payUrl);
+        expect(payer.calls).toEqual([]);
     });
 });

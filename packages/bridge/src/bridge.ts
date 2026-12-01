@@ -292,6 +292,14 @@ function settle(
 }
 
 // The step's deadline, else the page's on Payments' clock, else an allowance's 5-minute life
+// Settles once the call is cancelled, so a wait on another call's flight ends with it
+function cancelOf(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+        if (signal.aborted) resolve();
+        signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+}
+
 async function orderLife(
     pay: BridgePay,
     sc: Record<string, unknown> | undefined,
@@ -784,6 +792,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             micros: paid.amountMicros,
             minutes: orderMinutes(name, args, result as CallToolResult),
         });
+        // Another call is paying or watching this order, so this one waits and never pays it too
+        let behind = false;
+        for (let f = orders.busy(paid.orderId); f; f = orders.busy(paid.orderId)) {
+            behind = true;
+            await Promise.race([f, cancelOf(ctx.mcpReq.signal)]);
+            ctx.mcpReq.signal.throwIfAborted();
+        }
+        const after = orders.stateOf(paid.orderId);
+        if (behind && (after === "paid" || after === undefined)) return redeemOrder(paid);
         if (why !== null) {
             return linkPath(paid, {
                 kind: "check",
@@ -810,7 +827,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         orders.markPaying(paid.orderId, hold);
         // Each exit before pay holds the order as the link path does, a waiter waits on its prompt
         const unpaid = <T>(exit: () => T): T => {
-            orders.markPaid(paid.orderId, "unknown");
+            if (orders.flight(paid.orderId) === hold) orders.markPaid(paid.orderId, "unknown");
             const r = exit();
             const next = orders.flight(paid.orderId);
             if (next !== undefined && next !== hold) void next.then(ready, ready);
@@ -818,6 +835,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return r;
         };
         let payWait: number | undefined;
+        let reserved = false;
         try {
             // A person must answer within the order's life and still leave time to pay at its link
             if (pay.payer.asksPerson?.(payStep) ?? true) {
@@ -843,12 +861,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     const outcome = { kind: "unavailable" as const, reason: gate.reason };
                     return unpaid(() => linkPath(paid, { kind: "outcome", outcome }));
                 }
+                reserved = true;
             }
             ctx.mcpReq.signal.throwIfAborted();
         } catch (e) {
-            // A cancel or failure before pay frees the order unpaid, as if the call never ran
-            await auto?.settle(paid.orderId, { kind: "unavailable", reason: "start" });
-            orders.forget(paid.orderId);
+            // A cancel or failure before pay holds the order on its link, as the other exits do
+            if (reserved)
+                await auto?.settle(paid.orderId, { kind: "unavailable", reason: "start" });
+            if (orders.flight(paid.orderId) === hold) {
+                orders.markPaid(paid.orderId, "unknown");
+                orders.holdLink(paid.orderId);
+            }
             ready();
             throw e;
         }
@@ -870,7 +893,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 if (auto) await auto.settle(paid.orderId, o);
                 return o;
             });
-        orders.markPaying(paid.orderId, flight);
+        orders.markPaying(paid.orderId, flight, hold);
         void flight.then(ready);
         return afterPay(await flight);
 

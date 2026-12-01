@@ -147,14 +147,27 @@ export class PaidOrders {
         return { ...e.step, state: e.state };
     }
 
-    // Marks the order as being paid or watched with one shared promise, markTried records a pay run
-    markPaying(orderId: string, flight: Promise<unknown>): void {
+    // Marks the order paid or watched with one shared promise, never over another call's live one
+    markPaying(orderId: string, flight: Promise<unknown>, own?: Promise<unknown>): boolean {
         this.sweep();
         const e = this.entries.get(orderId);
-        if (!e) return;
+        if (!e) return false;
+        if (e.state === "paying" && this.flights.get(orderId) !== own) return false;
         e.state = "paying";
         e.at = this.now();
         this.flights.set(orderId, flight);
+        return true;
+    }
+
+    // The flight of a call that is paying or watching the order now
+    busy(orderId: string): Promise<unknown> | undefined {
+        return this.entries.get(orderId)?.state === "paying"
+            ? this.flights.get(orderId)
+            : undefined;
+    }
+
+    stateOf(orderId: string): Entry["state"] | undefined {
+        return this.entries.get(orderId)?.state;
     }
 
     linkOpened(orderId: string): boolean {

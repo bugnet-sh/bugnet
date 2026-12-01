@@ -388,6 +388,24 @@ it("finds a hold under each of its keys, and only those", () => {
     expect(orders.heldFor("start\0small-10m\x0030")).toBeUndefined();
 });
 
+it("never lets a flight take another call's live place, only its own", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m", step);
+    const hold = Promise.resolve("hold");
+    const other = Promise.resolve("other");
+    expect(orders.markPaying(orderId, hold)).toBe(true);
+    expect(orders.busy(orderId)).toBe(hold);
+    expect(orders.markPaying(orderId, other)).toBe(false);
+    expect(orders.flight(orderId)).toBe(hold);
+    const flight = Promise.resolve("pay");
+    expect(orders.markPaying(orderId, flight, hold)).toBe(true);
+    expect(orders.flight(orderId)).toBe(flight);
+    orders.markPaid(orderId, "paid");
+    expect(orders.busy(orderId)).toBeUndefined();
+    expect(orders.stateOf(orderId)).toBe("paid");
+    expect(orders.markPaying(orderId, other)).toBe(true);
+});
+
 it("never counts a watch on an order's link as a pay run", () => {
     const orders = new PaidOrders(() => 1_000);
     orders.see("start\0small-10m", step);
