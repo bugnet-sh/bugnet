@@ -238,11 +238,11 @@ export function routeAllowances(
     keyPaysAllowances: boolean,
 ): OrderPayer {
     return {
-        pay(step, maxMicros, onProgress) {
+        pay(step, maxMicros, onProgress, opts) {
             if (keyPaysAllowances || !isAllowanceStep(step)) {
-                return key.pay(step, maxMicros, onProgress);
+                return key.pay(step, maxMicros, onProgress, opts);
             }
-            if (other) return other.pay(step, maxMicros, onProgress);
+            if (other) return other.pay(step, maxMicros, onProgress, opts);
             return Promise.resolve({ kind: "unavailable", reason: "key_allowance" });
         },
     };

@@ -204,8 +204,24 @@ export type PayOutcome =
     // by names the payer, since only pay asks for Touch ID
     | { kind: "unknown"; by?: "pay" | "key" };
 
+export interface PayOptions {
+    // Ends pay's wait early, so an order with a short life still has time for its pay link
+    timeoutMs?: number;
+}
+
+// An x402 order lives 5 minutes unless the step says otherwise
+export const allowanceLifeMs = 5 * 60_000;
+// Room left for the pay link after pay gave up, and the least time Touch ID needs
+export const linkRoomMs = 2 * 60_000;
+export const minPayWaitMs = 60_000;
+
 export interface OrderPayer {
-    pay(step: PaymentStep, maxMicros: number, onProgress: () => void): Promise<PayOutcome>;
+    pay(
+        step: PaymentStep,
+        maxMicros: number,
+        onProgress: () => void,
+        opts?: PayOptions,
+    ): Promise<PayOutcome>;
 }
 
 export interface PayCliOptions {
@@ -227,13 +243,20 @@ export class PayCli implements OrderPayer {
         this.opts = opts;
     }
 
-    async pay(step: PaymentStep, maxMicros: number, onProgress: () => void): Promise<PayOutcome> {
+    async pay(
+        step: PaymentStep,
+        maxMicros: number,
+        onProgress: () => void,
+        opts: PayOptions = {},
+    ): Promise<PayOutcome> {
         const { log } = this.opts;
         log.info("pay started", { orderId: step.orderId });
-        let answer = await this.attempt(step, payArgs(this.opts.origin, maxMicros), onProgress);
+        const wait = opts.timeoutMs ?? this.opts.timeoutMs ?? payTimeoutMs;
+        const args = payArgs(this.opts.origin, maxMicros);
+        let answer = await this.attempt(step, args, onProgress, wait);
         if (answer.text !== null && networkBug.test(answer.text)) {
             log.info("pay retried without its limits", { orderId: step.orderId });
-            answer = await this.attempt(step, ["mcp"], onProgress);
+            answer = await this.attempt(step, ["mcp"], onProgress, wait);
         }
         const outcome = answer.outcome;
         log.info("pay finished", {
@@ -249,6 +272,7 @@ export class PayCli implements OrderPayer {
         step: PaymentStep,
         args: string[],
         onProgress: () => void,
+        wait: number,
     ): Promise<{ outcome: PayOutcome; text: string | null }> {
         const transport = new StdioClientTransport({
             command: this.opts.command,
@@ -271,7 +295,7 @@ export class PayCli implements OrderPayer {
             try {
                 const res = await client.callTool(
                     { name: tool, arguments: { url: step.payUrl } },
-                    { timeout: this.opts.timeoutMs ?? payTimeoutMs },
+                    { timeout: wait },
                 );
                 const text = (res.content as { type: string; text?: string }[])
                     .map((c) => (c.type === "text" ? (c.text ?? "") : ""))

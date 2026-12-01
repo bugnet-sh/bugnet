@@ -58,8 +58,12 @@ import {
     type PublicOrderState,
 } from "./orders.ts";
 import {
+    allowanceLifeMs,
     isAllowanceOrder,
     isPaidTool,
+    linkRoomMs,
+    minPayWaitMs,
+    payTimeoutMs,
     maxPaymentMicros,
     paymentStep,
     payLinkRefusal,
@@ -774,6 +778,21 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 return linkPath(paid, { kind: "outcome", outcome });
             }
         }
+        // An unanswered Touch ID must leave time to pay at the link before the order expires
+        const sc = (result as CallToolResult).structuredContent as { expiresAt?: unknown };
+        const given = typeof sc.expiresAt === "string" ? Date.parse(sc.expiresAt) : NaN;
+        const expiresAt = Number.isFinite(given)
+            ? given
+            : allowance
+              ? deps.now() + allowanceLifeMs
+              : undefined;
+        const payWait =
+            expiresAt === undefined
+                ? undefined
+                : Math.min(payTimeoutMs, expiresAt - linkRoomMs - deps.now());
+        if (payWait !== undefined && payWait < minPayWaitMs) {
+            return linkPath(paid, { kind: "short" });
+        }
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
         // The outcome is recorded as it lands, even when this call is already gone
@@ -783,6 +802,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 // Autopay held exactly the order's amount in the task, so pay may pay no more
                 auto ? paid.amountMicros : maxPaymentMicros([confirmed!]),
                 () => progress.note(waitingInPay),
+                payWait === undefined ? {} : { timeoutMs: payWait },
             )
             .catch((): PayOutcome => ({ kind: "unknown" }))
             .then(async (o) => {

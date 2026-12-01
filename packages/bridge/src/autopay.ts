@@ -691,7 +691,8 @@ export class Autopay {
                     `${head}: the next ${hit.ask.minutes} min for ${usdText(hit.ask.micros)} ` +
                     `would pass ${hit.cap} (${this.limit(hit.cap)}). ${this.spentText(hit)}.` +
                     this.endsAt(t) +
-                    " To add time now, call bugnet_extend and the user pays that extension by hand " +
+                    " To add time now, call bugnet_extend and the user pays that extension by " +
+                    "hand " +
                     `at its link. ${this.raiseText(hit.cap)}`;
                 Object.assign(log, { cap: hit.cap });
                 break;
@@ -714,7 +715,8 @@ export class Autopay {
                 break;
             case "review":
                 line =
-                    `${head}: its payment for order ${why.step.orderId} is being checked by hand, ` +
+                    `${head}: its payment for order ${why.step.orderId} is being checked by ` +
+                    "hand, " +
                     `so it pays nothing more. Tell the user before paying again.${this.endsAt(t)}`;
                 break;
             case "gone":
@@ -727,7 +729,8 @@ export class Autopay {
                 break;
             case "refunded":
                 line =
-                    `${head}: it paid order ${why.step.orderId} for more time, but Bugnet did not ` +
+                    `${head}: it paid order ${why.step.orderId} for more time, but Bugnet ` +
+                    "did not " +
                     `apply it (${why.detail}).${spentOrderText(why.step)}`;
                 break;
             case "unconfirmed":
@@ -756,7 +759,8 @@ export class Autopay {
                 : park.why === "unpaid"
                   ? `${head}. ${park.line}`
                   : park.why === "held"
-                    ? `${head}: the payment for order ${park.orderId} may still land, so it opens ` +
+                    ? `${head}: the payment for order ${park.orderId} may still land, so it ` +
+                      "opens " +
                       "no second order. The next bugnet_extend for this sandbox uses that order " +
                       "if it did."
                     : {
@@ -1172,7 +1176,8 @@ export class Autopay {
         this.note(
             handle,
             `Autopay extended this sandbox by ${paid.minutes} min for ${usdText(paid.micros)} ` +
-                `(task: ${usdText(total.micros)} of ${dollars(this.deps.settings.taskMicros)} spent).`,
+                `(task: ${usdText(total.micros)} of ` +
+                `${dollars(this.deps.settings.taskMicros)} spent).`,
         );
         if (!Number.isFinite(deadline)) {
             return this.schedule(handle, t, this.deps.now() + retryMs);

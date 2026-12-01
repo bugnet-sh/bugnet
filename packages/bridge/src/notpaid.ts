@@ -14,7 +14,9 @@ export type NotPaid =
       }
     | { kind: "tried" }
     // The order's link went to the user before pay ran, so pay never runs on it
-    | { kind: "linked" };
+    | { kind: "linked" }
+    // The order expires too soon to wait for Touch ID and still leave time for its link
+    | { kind: "short" };
 
 // A refusal travels from Payments through pay, so only a plain code reaches the agent
 function code(reason: string): string {
@@ -100,6 +102,8 @@ export function notPaidLine(why: NotPaid): string {
               ? checkCause(why)
               : why.kind === "tried"
                 ? "it already tried this order, and never tries one twice"
-                : "the order's pay link was already given out, so it is paid only there";
+                : why.kind === "short"
+                  ? "the order expires too soon to wait for Touch ID"
+                  : "the order's pay link was already given out, so it is paid only there";
     return `The wallet on this computer did not pay: ${cause}.`;
 }

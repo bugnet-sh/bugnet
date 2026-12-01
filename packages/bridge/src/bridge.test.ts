@@ -39,7 +39,13 @@ import {
 } from "./linkpay.ts";
 import { notPaidLine } from "./notpaid.ts";
 import { afterPaymentText, spentOrderText, unpaidText, type PublicOrderState } from "./orders.ts";
-import { solanaMainnet, usdcMint, type PayOutcome, type PaymentStep } from "./pay.ts";
+import {
+    solanaMainnet,
+    usdcMint,
+    type OrderPayer,
+    type PayOutcome,
+    type PaymentStep,
+} from "./pay.ts";
 import type { X402PaymentRequired } from "./payment.ts";
 import type { CallOptions, RemoteResult, RemoteTools } from "./remote.ts";
 import type { BridgePay } from "./bridge.ts";
@@ -2800,6 +2806,32 @@ describe("paying by link, the gateway stand-in", () => {
             arguments: { orderId: standInOrder, claim: standInClaim },
         });
         expect(started).toEqual(new Set([mine]));
+    });
+});
+
+describe("an x402 order's short life", () => {
+    it("leaves an unanswered Touch ID time for the pay link before the order expires", async () => {
+        const gw = await budgetGateway();
+        let now = testNow;
+        const waits: (number | undefined)[] = [];
+        // pay never answers, so it runs out the wait the bridge gives it
+        const payer: OrderPayer = {
+            async pay(_step, _max, _note, opts) {
+                waits.push(opts?.timeoutMs);
+                now += opts?.timeoutMs ?? 301_000;
+                return { kind: "unknown", by: "pay" };
+            },
+        };
+        const pay = devPay(gw.payments, payer, {
+            // An allowance order lives 5 minutes
+            status: async () => (now >= testNow + 300_000 ? "expired" : "unpaid"),
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay, now: () => now } });
+        const r = await b.client.callTool({ name: "bugnet_x402_budget", arguments: budgetArgs });
+        expect(waits).toEqual([180_000]);
+        const text = (r.content as { text: string }[]).map((c) => c.text).join("\n");
+        expect(text).toContain("Pay $1.003 USDC here:");
+        expect(now).toBeLessThan(testNow + 300_000);
     });
 });
 

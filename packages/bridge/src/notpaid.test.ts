@@ -88,6 +88,7 @@ describe("why the wallet on this computer did not pay", () => {
             "the order is not for USDC on Solana mainnet.",
         ],
         [{ kind: "tried" }, "it already tried this order, and never tries one twice."],
+        [{ kind: "short" }, "the order expires too soon to wait for Touch ID."],
         [
             { kind: "linked" },
             "the order's pay link was already given out, so it is paid only there.",

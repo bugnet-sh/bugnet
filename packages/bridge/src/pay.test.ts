@@ -286,7 +286,11 @@ describe("PayCli", () => {
 
     const step = paymentStep("bugnet_start", stepResult())!;
 
-    const run = async (env: Record<string, string> = {}, opts: Partial<PayCliOptions> = {}) => {
+    const run = async (
+        env: Record<string, string> = {},
+        opts: Partial<PayCliOptions> = {},
+        timeoutMs?: number,
+    ) => {
         const { log, lines } = recordingLog();
         const record = join(dir, `record-${++n}.json`);
         const cli = new PayCli({
@@ -303,9 +307,14 @@ describe("PayCli", () => {
             ...opts,
         });
         let notes = 0;
-        const outcome = await cli.pay(step, 50_000, () => {
-            notes += 1;
-        });
+        const outcome = await cli.pay(
+            step,
+            50_000,
+            () => {
+                notes += 1;
+            },
+            timeoutMs === undefined ? undefined : { timeoutMs },
+        );
         const starts = await readFile(`${record}.starts`, "utf8").then(
             (t) => t.split("\n").filter(Boolean).length,
             () => 0,
@@ -408,6 +417,11 @@ describe("PayCli", () => {
             kind: "unknown",
             by: "pay",
         });
+    });
+
+    it("waits no longer than the order's life allows when the call says so", async () => {
+        const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, {}, 300);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
     });
 
     it("answers unknown when pay outlives its timeout, since it may have paid", async () => {
