@@ -1603,6 +1603,22 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
     });
 
+    it("never gives a held 10-minute order to a start of another window", async () => {
+        const remote = fakeRemote(handled);
+        const pay = devPay(testPayments(), null, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(remote.calls).toHaveLength(1);
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...standInArgs, minutes: 60 },
+        });
+        expect(remote.calls).toHaveLength(2);
+        expect(remote.calls[1]!.params.arguments).toEqual({ ...standInArgs, minutes: 60 });
+    });
+
     it("gives a lasting pay refusal's order to a fresh start", async () => {
         const gw = await gateway(requirePayments());
         const payer = payingPayer(gw.payments, {

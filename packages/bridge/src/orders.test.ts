@@ -70,6 +70,22 @@ it("keys a start by package and an extend by sandbox and package", () => {
     expect(orderKey("bugnet_status", { packageId: "small-10m" })).toBeNull();
 });
 
+it("keys a start by its window too, so a held order never buys a different one", () => {
+    const start = (minutes?: unknown) =>
+        orderKey("bugnet_start", {
+            quoteId: "q",
+            packageId: "small-10m",
+            ...(minutes === undefined ? {} : { minutes }),
+        });
+    const keys = [start(), start(10), start(60), start("60"), start(null)];
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(start(60)).toBe("start\0small-10m\x0060");
+    expect(start(60)).toBe(start(60));
+    expect(
+        orderKey("bugnet_extend", { handle: testHandle, packageId: "small-10m", minutes: 60 }),
+    ).toBe(`extend\0${testHandle}\0small-10m`);
+});
+
 describe("allowance orders", () => {
     const base = {
         handle: testHandle,

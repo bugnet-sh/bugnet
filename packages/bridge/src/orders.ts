@@ -22,7 +22,11 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
             : null;
     }
     if (typeof packageId !== "string") return null;
-    if (tool === "bugnet_start") return `start\0${packageId}`;
+    if (tool === "bugnet_start") {
+        // The paid window is part of the order's terms, the package's own when minutes is absent
+        const window = args.minutes === undefined ? "" : `\0${JSON.stringify(args.minutes)}`;
+        return `start\0${packageId}${window}`;
+    }
     if (tool === "bugnet_extend" && typeof handle === "string") {
         return `extend\0${handle}\0${packageId}`;
     }
