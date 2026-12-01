@@ -35,6 +35,9 @@ function outcomeCause(outcome: NotPaid & { kind: "outcome" }): string {
         }
         if (reason === "autopay_task")
             return "autopay could not tell which sandbox the order is for";
+        if (reason === "autopay_not_owned") {
+            return "autopay pays only for sandboxes this bridge started";
+        }
         if (reason === "no_curl") return "this pay has no curl tool";
         return `the wallet could not pay it (${reason})`;
     }

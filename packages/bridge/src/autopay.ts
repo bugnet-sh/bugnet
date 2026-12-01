@@ -232,6 +232,9 @@ export class Autopay {
     private readonly notes = new Map<string, string[]>();
     private readonly capped = new Map<string, readonly string[]>();
     private readonly running = new Set<Promise<void>>();
+    // Sandboxes this bridge started under autopay, and start orders it opened itself
+    private readonly owned = new Set<string>();
+    private readonly openedOrders = new Set<string>();
 
     constructor(deps: AutopayDeps) {
         this.deps = deps;
@@ -284,9 +287,18 @@ export class Autopay {
         }
     }
 
+    noteOpened(orderId: string): void {
+        this.openedOrders.add(orderId);
+    }
+
+    opened(orderId: string): boolean {
+        return this.openedOrders.has(orderId);
+    }
+
     // A sandbox this bridge started, whose start order joins its task and which auto-extend watches
     async started(handle: string, result: RemoteResult): Promise<void> {
         if (isInputRequiredResult(result)) return;
+        this.owned.add(handle);
         const sc = (result as CallToolResult).structuredContent as
             { orderId?: unknown; deadline?: unknown } | undefined;
         if (typeof sc?.orderId === "string") {
@@ -332,6 +344,9 @@ export class Autopay {
         if (tool !== "bugnet_start" && handle === null) {
             return { kind: "refused", reason: "autopay_task" };
         }
+        // An injected handle or order would otherwise spend the user's money with no click
+        const own = handle === null ? this.openedOrders.has(step.orderId) : this.owned.has(handle);
+        if (!own) return { kind: "refused", reason: "autopay_not_owned" };
         const minutes = orderMinutes(tool, args, result);
         if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
         const task = handle === null ? orderTask(step.orderId) : handleTask(handle);

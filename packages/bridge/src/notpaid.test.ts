@@ -44,6 +44,10 @@ describe("why the wallet on this computer did not pay", () => {
             "autopay could not tell which sandbox the order is for.",
         ],
         [
+            { kind: "outcome", outcome: { kind: "unavailable", reason: "autopay_not_owned" } },
+            "autopay pays only for sandboxes this bridge started.",
+        ],
+        [
             { kind: "outcome", outcome: { kind: "unavailable", reason: "key_payment_cap" } },
             "the price is above max_payment_usd (key_payment_cap).",
         ],

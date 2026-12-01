@@ -678,7 +678,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const settling: PaymentStep | undefined = held ?? mine;
         if (!step) return settling ? settle(orders, result, settling, ctx.mcpReq.signal) : result;
         const paid: PaymentStep = step;
-        if (name === "bugnet_start") relayed.add(paid.orderId);
+        // Only an order this bridge opened, or already passed on, makes its sandbox this bridge's
+        const ownOrder =
+            (args.orderId === undefined && held === undefined) ||
+            relayed.has(paid.orderId) ||
+            deps.autopay?.opened(paid.orderId) === true;
+        if (name === "bugnet_start" && ownOrder) {
+            relayed.add(paid.orderId);
+            deps.autopay?.noteOpened(paid.orderId);
+        }
         const confirmed = priceMicros(args.confirmPriceUsd);
         const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };
         const allowance = isAllowanceOrder(name, args, result as CallToolResult, pins);

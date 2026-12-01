@@ -228,7 +228,8 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
             }
             if (name === "bugnet_start") {
                 if (typeof args.orderId === "string") {
-                    if (!paid?.paid) return failed("not paid");
+                    // An unpaid order named with its claim gets its payment step, as the gateway does
+                    if (!paid?.paid) return paymentStepFor(args.orderId, 50_000, "start");
                     return ok({ handle, orderId: args.orderId, deadline: iso(box.deadline) });
                 }
                 const id = `ord_start${++n}`;
@@ -885,8 +886,7 @@ describe("the bridge under autopay", () => {
     ] as const)(
         "answers %s plainly at task_usd, with the link the user may still pay by hand",
         async (tool, extra, price) => {
-            const s = build({ settings: { taskMicros: 3_000 } });
-            s.autopay.observe("bugnet_status", { handle }, ok({ deadline: iso(s.box.deadline) }));
+            const s = await started({ settings: { taskMicros: 3_000 } });
             const b = await bridgeWith(s);
             const args = { handle, ...extra };
             const r = await b.client.callTool({ name: tool, arguments: args });
@@ -978,6 +978,87 @@ describe("the bridge under autopay", () => {
         await s.clock.advance(30 * minute, s.autopay);
         expect(names(s)).toEqual(["bugnet_stop"]);
         expect(s.payer.calls).toEqual([]);
+    });
+
+    it.each([
+        ["bugnet_extend", { packageId: "small-10m-more", confirmPriceUsd: "0.003355" }],
+        ["bugnet_x402_budget", { amountUsd: "1.00", confirmPriceUsd: "1.003" }],
+    ] as const)(
+        "pays nothing with no click for %s on a sandbox it did not start",
+        async (tool, extra) => {
+            const s = build();
+            const b = await bridgeWith(s);
+            const r = await b.client.callTool({
+                name: tool,
+                arguments: { handle: "sbx_" + "q".repeat(26), ...extra },
+            });
+            expect(s.payer.calls).toEqual([]);
+            expect(text(r).split("\n")[0]).toBe(
+                "The wallet on this computer did not pay: autopay pays only for sandboxes this " +
+                    "bridge started.",
+            );
+        },
+    );
+
+    it("pays nothing with no click for a start order it did not open, nor trusts its sandbox", async () => {
+        const s = build();
+        const started = new Set<string>();
+        const b = await connectBridge({
+            remote: s.remote,
+            deps: { pay: s.pay, autopay: s.autopay, now: s.clock.now, started },
+        });
+        open.push(b.close);
+        const foreign = { orderId: "ord_theirs", claim };
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05", ...foreign };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r).split("\n")[0]).toBe(
+            "The wallet on this computer did not pay: autopay pays only for sandboxes this " +
+                "bridge started.",
+        );
+        // Paid by someone else, its sandbox is never this bridge's own
+        s.remote.orders.set("ord_theirs", { paid: true, applied: false, kind: "start" });
+        const done = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect((done.structuredContent as { handle: string }).handle).toBe(handle);
+        expect(started.has(handle)).toBe(false);
+        await s.clock.advance(30 * minute, s.autopay);
+        expect(names(s).filter((n) => n === "bugnet_status")).toEqual([]);
+    });
+
+    it("pays a start order it opened itself when the agent names it again", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        s.today.micros = 4_990_000;
+        // The daily cap holds the first order on its link, unpaid
+        await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect(s.payer.calls).toEqual([]);
+        const step = await s.autopay.gate(
+            "bugnet_start",
+            { ...args, orderId: "ord_start1", claim },
+            paymentStepFor("ord_start1", 50_000, "start"),
+            {
+                tool: "bugnet_start",
+                orderId: "ord_start1",
+                claim,
+                payUrl: `${testPayOrigin}/o/ord_start1`,
+                amountMicros: 50_000,
+            },
+        );
+        expect(step.kind).toBe("cap");
+        const theirs = await s.autopay.gate(
+            "bugnet_start",
+            { ...args, orderId: "ord_other", claim },
+            paymentStepFor("ord_other", 50_000, "start"),
+            {
+                tool: "bugnet_start",
+                orderId: "ord_other",
+                claim,
+                payUrl: `${testPayOrigin}/o/ord_other`,
+                amountMicros: 50_000,
+            },
+        );
+        expect(theirs).toEqual({ kind: "refused", reason: "autopay_not_owned" });
     });
 
     it("checks the daily cap before the key signs", async () => {
