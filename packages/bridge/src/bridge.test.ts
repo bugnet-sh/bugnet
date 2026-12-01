@@ -28,7 +28,7 @@ import { keySigner, signerFromBytes } from "./keyfile.ts";
 import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { stderrLog } from "./log.ts";
 import { SpendLedger } from "./spend.ts";
-import { linkState, lostLinkText, paymentStepResult } from "./linkpay.ts";
+import { linkState, lostLinkText, paymentStepResult, promptTimeoutText } from "./linkpay.ts";
 import { notPaidLine } from "./notpaid.ts";
 import { afterPaymentText, spentOrderText, unpaidText, type PublicOrderState } from "./orders.ts";
 import { solanaMainnet, usdcMint, type PayOutcome, type PaymentStep } from "./pay.ts";
@@ -851,8 +851,11 @@ describe.each(["legacy", "modern"] as const)("paying for x402 allowances, %s cli
         expect(paidIn(r)).toBe("$1.00");
         const id = gw.payments.orders[1]!.orderId;
         expect(b.urls).toEqual([`${testPayOrigin}/o/${id}`]);
+        // A 2025 client gets the prompt that closes itself, a 2026 one the round trip dialog
         expect(b.prompts).toEqual([
-            `Pay $1.003 USDC for Bugnet order ${id} with a Solana wallet in your browser. The agent goes on once it is paid.`,
+            era === "legacy"
+                ? "Pay $1.003 USDC for your Bugnet sandbox's paid API calls"
+                : `Pay $1.003 USDC for Bugnet order ${id} with a Solana wallet in your browser. The agent goes on once it is paid.`,
         ]);
         expect(gw.payments.orders[1]!.claim).toMatch(/^[A-Za-z0-9_-]{43}$/);
         expect(gw.payments.orders[1]).not.toHaveProperty("amountMicros");
@@ -1401,8 +1404,10 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(gw.payments.orders).toHaveLength(2);
         expect(b.urls).toEqual([`${testPayOrigin}/o/${redeem.orderId}`]);
         expect(b.prompts).toEqual([
-            `Pay $0.05 USDC for Bugnet order ${redeem.orderId} with a Solana ` +
-                "wallet in your browser. The agent goes on once it is paid.",
+            era === "legacy"
+                ? "Pay $0.05 USDC to start your Bugnet sandbox"
+                : `Pay $0.05 USDC for Bugnet order ${redeem.orderId} with a Solana ` +
+                  "wallet in your browser. The agent goes on once it is paid.",
         ]);
         expect(create.orderId).toBeUndefined();
         expect(redeem.claim).toMatch(/^[A-Za-z0-9_-]{43}$/);
@@ -1582,28 +1587,32 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
     });
 
-    it("gives a declined link's order to a new start, until it expired", async () => {
-        const gw = await gateway(requirePayments());
-        const reads: (PublicOrderState | null)[] = ["unpaid", "expired"];
-        const pay = devPay(gw.payments, null, { status: async () => reads.shift() ?? null });
-        const b = await bridge({
-            gateway: gw.url,
-            era,
-            elicitUrl: () => ({ action: "decline" }),
-            deps: { pay },
-        });
-        const args = startArgs(await quoteId(b.client));
-        const first = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        const id = (first.structuredContent as { orderId: string }).orderId;
-        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: id, state: "unknown" });
-        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect(again.structuredContent).toEqual(expect.objectContaining({ orderId: id }));
-        expect(b.urls).toEqual([`${testPayOrigin}/o/${id}`, `${testPayOrigin}/o/${id}`]);
-        expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
-        const fresh = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect((fresh.structuredContent as { orderId: string }).orderId).not.toBe(id);
-        expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(2);
-    });
+    // A 2025 client's prompt decline has its own tests with the prompt that closes itself
+    it.skipIf(era === "legacy")(
+        "gives a declined link's order to a new start, until it expired",
+        async () => {
+            const gw = await gateway(requirePayments());
+            const reads: (PublicOrderState | null)[] = ["unpaid", "expired"];
+            const pay = devPay(gw.payments, null, { status: async () => reads.shift() ?? null });
+            const b = await bridge({
+                gateway: gw.url,
+                era,
+                elicitUrl: () => ({ action: "decline" }),
+                deps: { pay },
+            });
+            const args = startArgs(await quoteId(b.client));
+            const first = await b.client.callTool({ name: "bugnet_start", arguments: args });
+            const id = (first.structuredContent as { orderId: string }).orderId;
+            expect(pay.orders.heldFor(key)).toMatchObject({ orderId: id, state: "unknown" });
+            const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
+            expect(again.structuredContent).toEqual(expect.objectContaining({ orderId: id }));
+            expect(b.urls).toEqual([`${testPayOrigin}/o/${id}`, `${testPayOrigin}/o/${id}`]);
+            expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
+            const fresh = await b.client.callTool({ name: "bugnet_start", arguments: args });
+            expect((fresh.structuredContent as { orderId: string }).orderId).not.toBe(id);
+            expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(2);
+        },
+    );
 
     it("gives a client that cannot open links the same order on a fresh start", async () => {
         const gw = await gateway(requirePayments());
@@ -1842,51 +1851,234 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         });
         const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
         expect(r.isError).toBe(true);
-        expect((r.content as { text: string }[])[0]!.text).toBe(unpaidText(outcome, standInStep));
+        // A 2025 client's prompt closes unpaid and gives the agent the link to show instead
+        expect((r.content as { text: string }[])[0]!.text).toBe(
+            era === "legacy" && outcome === "timeout"
+                ? (
+                      paymentStepResult(standInStep, "q", [promptTimeoutText]).content[0] as {
+                          text: string;
+                      }
+                  ).text
+                : unpaidText(outcome, standInStep),
+        );
         expect(remote.calls).toHaveLength(1);
     });
 
-    it("answers a declined link with the payment step and forwards nothing", async () => {
+    it.skipIf(era === "legacy")(
+        "answers a declined link with the payment step and forwards nothing",
+        async () => {
+            const remote = fakeRemote(handled);
+            const b = await bridge({
+                remote,
+                era,
+                elicitUrl: () => ({ action: "decline" }),
+                deps: { pay: devPay(testPayments(), null, { status: async () => "paid" }) },
+            });
+            const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+            expect(remote.calls).toHaveLength(1);
+        },
+    );
+});
+
+/* The client's own pay prompt, on a 2025 connection */
+
+// A 2025 client that takes URL prompts, and Claude Code, which probes for 2026 first
+const promptClients = [
+    ["a 2025 client with URL prompts", { era: "legacy" }],
+    ["Claude Code", { era: "modern", clientName: "claude-code" }],
+] as const;
+
+describe.each(promptClients)("paying through the pay prompt of %s", (_n, client) => {
+    it("shows the link as a prompt, closes it once paid and returns the sandbox", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments, {
+            outcome: { kind: "unavailable", reason: "start" },
+            pays: false,
+        });
+        const started = new Set<string>();
+        const b = await bridge({
+            gateway: gw.url,
+            ...client,
+            elicitUrl: () => ({ action: "accept" }),
+            deps: {
+                started,
+                payLinkDialog: false,
+                pay: devPay(gw.payments, payer, {
+                    status: queued(gw.payments, ["unpaid", "unpaid", "paid"]),
+                }),
+            },
+        });
+        const seen: string[] = [];
+        const r = await b.client.callTool(
+            { name: "bugnet_start", arguments: startArgs(await quoteId(b.client)) },
+            { onprogress: (p) => seen.push(p.message ?? "") },
+        );
+        expect((r.structuredContent as { handle: string }).handle).toBe(testHandle);
+        const { step } = payer.calls[0]!;
+        expect(b.urls).toEqual([step.payUrl]);
+        expect(b.prompts).toEqual([
+            "The wallet on this computer did not pay: pay could not be started. " +
+                "Pay $0.05 USDC to start your Bugnet sandbox",
+        ]);
+        expect(b.promptIds).toEqual([`bugnet-pay-${step.orderId}`]);
+        expect(b.completed).toEqual([`bugnet-pay-${step.orderId}`]);
+        expect(seen).toContain(`Pay $0.05 USDC here: ${step.payUrl}`);
+        expect(gw.payments.orders.slice(1)).toEqual([{ orderId: step.orderId, claim: step.claim }]);
+        expect(started).toEqual(new Set([testHandle]));
+    });
+
+    it("shows the prompt without a reason line when pay is off", async () => {
         const remote = fakeRemote(handled);
         const b = await bridge({
             remote,
-            era,
-            elicitUrl: () => ({ action: "decline" }),
+            ...client,
+            elicitUrl: () => ({ action: "accept" }),
             deps: { pay: devPay(testPayments(), null, { status: async () => "paid" }) },
         });
         const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
-        expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
+        expect(b.prompts).toEqual(["Pay $0.05 USDC to start your Bugnet sandbox"]);
+        expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
+    });
+
+    it("cancels a prompt still unanswered once the order is paid", async () => {
+        const remote = fakeRemote(handled);
+        let cancelled = false;
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: (_url, _message, signal) =>
+                new Promise((resolve) =>
+                    signal.addEventListener("abort", () => {
+                        cancelled = true;
+                        resolve({ action: "cancel" });
+                    }),
+                ),
+            deps: { pay: devPay(testPayments(), null, { status: async () => "paid" }) },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
+        await vi.waitFor(() => expect(cancelled).toBe(true));
+    });
+
+    it("gives the agent the link when the user closes the prompt, and the prompt again next start", async () => {
+        const remote = fakeRemote(handled);
+        const pay = devPay(testPayments(), null, {
+            status: async () => "unpaid",
+            sleep: () => new Promise((r) => setTimeout(r, 5)),
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => ({ action: "decline" }),
+            deps: { pay },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r).toEqual(
+            expect.objectContaining(
+                paymentStepResult(standInStep, "q", ["The pay prompt closed without a payment."]),
+            ),
+        );
+        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(b.urls).toEqual([standInStep.payUrl, standInStep.payUrl]);
         expect(remote.calls).toHaveLength(1);
+    });
+
+    it("says the prompt closed unpaid after 10 minutes, closes it and keeps the hold", async () => {
+        // deps.now and pay.sleep share one clock, so the 600_000 ms of a timeout pass at once
+        const clock = { t: testNow };
+        const remote = fakeRemote(handled);
+        const pay = devPay(testPayments(), null, {
+            status: async () => "unpaid",
+            sleep: async (ms) => {
+                clock.t += ms;
+            },
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => ({ action: "accept" }),
+            deps: { now: () => clock.t, pay },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r).toEqual(
+            expect.objectContaining(
+                paymentStepResult(standInStep, "q", [
+                    "The pay prompt closed after 10 minutes without a payment.",
+                ]),
+            ),
+        );
+        expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
+        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
+        expect(remote.calls).toHaveLength(1);
+    });
+
+    it("closes the prompt of an order that expired and says so", async () => {
+        const remote = fakeRemote(handled);
+        const pay = devPay(testPayments(), null, { status: async () => "expired" });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => ({ action: "accept" }),
+            deps: { pay },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r.isError).toBe(true);
+        expect((r.content as { text: string }[])[0]!.text).toBe(unpaidText("expired", standInStep));
+        expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
+        expect(pay.orders.heldFor(key)).toBeUndefined();
+    });
+
+    it("falls back to the link step when the client cannot show the prompt", async () => {
+        const remote = fakeRemote(handled);
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => {
+                throw new Error("no dialogs here");
+            },
+            deps: { pay: devPay(testPayments(), null, { status: async () => "unpaid" }) },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
     });
 });
 
 describe.each(["legacy", "modern"] as const)("redeeming a link order, %s client", (era) => {
-    it("gives a client with URL dialogs the link in chat by default, and redeem waits on its own", async () => {
-        const gw = await gateway(requirePayments());
-        const pay = devPay(gw.payments, null, { status: queued(gw.payments, ["unpaid", "paid"]) });
-        const b = await bridge({
-            gateway: gw.url,
-            era,
-            elicitUrl: () => ({ action: "accept" }),
-            deps: { pay, payLinkDialog: false },
-        });
-        const args = startArgs(await quoteId(b.client));
-        const step = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect(b.urls).toEqual([]);
-        expect(step.isError).toBe(true);
-        const { orderId, claim, payUrl } = step.structuredContent as {
-            orderId: string;
-            claim: string;
-            payUrl: string;
-        };
-        expect(payUrl).toBe(`${testPayOrigin}/o/${orderId}`);
-        const r = await b.client.callTool({
-            name: "bugnet_redeem",
-            arguments: { orderId, claim, quoteId: args.quoteId },
-        });
-        expect((r.structuredContent as { handle: string }).handle).toBe(testHandle);
-        expect(b.urls).toEqual([]);
-    });
+    // A 2025 client takes the prompt that closes itself whatever pay_link_dialog says
+    it.skipIf(era === "legacy")(
+        "gives a client with URL dialogs the link in chat by default, and redeem waits on its own",
+        async () => {
+            const gw = await gateway(requirePayments());
+            const pay = devPay(gw.payments, null, {
+                status: queued(gw.payments, ["unpaid", "paid"]),
+            });
+            const b = await bridge({
+                gateway: gw.url,
+                era,
+                elicitUrl: () => ({ action: "accept" }),
+                deps: { pay, payLinkDialog: false },
+            });
+            const args = startArgs(await quoteId(b.client));
+            const step = await b.client.callTool({ name: "bugnet_start", arguments: args });
+            expect(b.urls).toEqual([]);
+            expect(step.isError).toBe(true);
+            const { orderId, claim, payUrl } = step.structuredContent as {
+                orderId: string;
+                claim: string;
+                payUrl: string;
+            };
+            expect(payUrl).toBe(`${testPayOrigin}/o/${orderId}`);
+            const r = await b.client.callTool({
+                name: "bugnet_redeem",
+                arguments: { orderId, claim, quoteId: args.quoteId },
+            });
+            expect((r.structuredContent as { handle: string }).handle).toBe(testHandle);
+            expect(b.urls).toEqual([]);
+        },
+    );
 
     it.each([
         ["unpaid", ["unpaid", "unpaid", "paid"]],

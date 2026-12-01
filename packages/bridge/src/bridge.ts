@@ -22,8 +22,14 @@ import {
     canElicitUrl,
     lostLinkText,
     linkStateOrderId,
+    payLine,
     payLinkRequest,
     paymentStepResult,
+    promptClosedText,
+    promptId,
+    promptMessage,
+    promptTimeoutMs,
+    promptTimeoutText,
     showLinkResult,
     firstWaitMs,
     readLinkState,
@@ -259,18 +265,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
     // Without the dialog the agent shows the link and bugnet_redeem waits for the payment itself
     const linkDialog = (ctx: ServerContext): boolean =>
         deps.payLinkDialog === true && canElicitUrl(clientCapabilities(ctx));
-    // The order this computer's wallet did not pay stays held on its link, for the user to pay there
-    const linkPath = async (
-        step: PaymentStep,
-        quoteId: string | undefined,
-        ctx: ServerContext,
-        orders: PaidOrders,
-        why?: NotPaid,
-    ): Promise<RemoteResult> => {
-        orders.holdLink(step.orderId);
-        const line = why === undefined ? undefined : notPaidLine(why);
-        if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
-        return paymentStepResult(step, quoteId, line === undefined ? [] : [line]);
+    // On a 2025 connection a client that takes URL prompts closes one when told the order is paid
+    const urlPrompts = (ctx: ServerContext): boolean => {
+        const version = server.getNegotiatedProtocolVersion();
+        return (
+            version !== undefined &&
+            version >= "2025-11-25" &&
+            version < "2026-07-28" &&
+            canElicitUrl(clientCapabilities(ctx))
+        );
     };
     // Orders whose payment step this bridge passed on, the only ones a start may name as its own
     const relayed = new Set<string>();
@@ -345,14 +348,19 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             }
             return settle(orders, again, paid, ctx.mcpReq.signal);
         };
-        // Polls the order's page until it is paid, and redeems it then
-        const waitAndRedeem = async (paid: PaymentStep, link: boolean): Promise<RemoteResult> => {
+        // Polls the order's page, keeping its hold in step with what the page says
+        const watch = (
+            paid: PaymentStep,
+            link: boolean,
+            signal: AbortSignal,
+            note: () => void,
+        ): Promise<LinkOutcome> => {
             // The hold is set inside the poll before it ends, as a pay's outcome is
             const poll = waitPaid(
                 paid.orderId,
                 { status: pay.status, ...(pay.sleep ? { sleep: pay.sleep } : {}), now: deps.now },
-                ctx.mcpReq.signal,
-                () => progress.note(`waiting for the payment at ${paid.payUrl}`),
+                signal,
+                note,
             ).then(
                 (o) => {
                     // A timeout or review may still be paid, a refunded one goes on its next read
@@ -373,11 +381,79 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 paid.orderId,
                 poll.catch(() => {}),
             );
-            const outcome: LinkOutcome = await poll;
+            return poll;
+        };
+        // Polls the order's page until it is paid, and redeems it then
+        const waitAndRedeem = async (paid: PaymentStep, link: boolean): Promise<RemoteResult> => {
+            const outcome = await watch(paid, link, ctx.mcpReq.signal, () =>
+                progress.note(`waiting for the payment at ${paid.payUrl}`),
+            );
             if (outcome === "paid") return redeemOrder(paid);
             return toolError(unpaidText(outcome, paid));
         };
-        return { redeemOrder, waitAndRedeem };
+        // Shows the link as the client's own prompt, waits for the payment and closes the prompt
+        const promptAndRedeem = async (
+            paid: PaymentStep,
+            quoteId: string | undefined,
+            why?: string,
+        ): Promise<RemoteResult> => {
+            const elicitationId = promptId(paid.orderId);
+            const lead = why === undefined ? [] : [why];
+            // Cancels the prompt request once the call is done, closing a prompt still unanswered
+            const done = new AbortController();
+            // Ends the watch once the user closed the prompt or the client could not show it
+            const closed = new AbortController();
+            let answer = "accept";
+            ctx.mcpReq
+                .elicitInput(
+                    {
+                        mode: "url",
+                        elicitationId,
+                        url: paid.payUrl,
+                        message: promptMessage(paid, why),
+                    },
+                    {
+                        signal: AbortSignal.any([ctx.mcpReq.signal, done.signal]),
+                        timeout: promptTimeoutMs,
+                    },
+                )
+                .then(
+                    (r) => r.action,
+                    () => "failed",
+                )
+                .then((a) => {
+                    if (a === "accept" || done.signal.aborted) return;
+                    answer = a;
+                    closed.abort();
+                });
+            let outcome: LinkOutcome | undefined;
+            try {
+                outcome = await watch(
+                    paid,
+                    true,
+                    AbortSignal.any([ctx.mcpReq.signal, closed.signal]),
+                    () => progress.note(payLine(paid)),
+                );
+            } catch (e) {
+                if (ctx.mcpReq.signal.aborted) throw e;
+            } finally {
+                done.abort();
+            }
+            if (outcome === undefined) {
+                // The order stays held on its link, which the agent now shows the user
+                if (answer === "failed") return paymentStepResult(paid, quoteId, lead);
+                return paymentStepResult(paid, quoteId, [...lead, promptClosedText]);
+            }
+            await ctx.mcpReq
+                .notify({ method: "notifications/elicitation/complete", params: { elicitationId } })
+                .catch(() => {});
+            if (outcome === "paid") return redeemOrder(paid);
+            if (outcome === "timeout") {
+                return paymentStepResult(paid, quoteId, [...lead, promptTimeoutText]);
+            }
+            return toolError(unpaidText(outcome, paid));
+        };
+        return { redeemOrder, waitAndRedeem, promptAndRedeem };
     };
 
     // Orders whose first short redeem wait is spent, so later redeems wait the full time
@@ -428,10 +504,23 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const ownPayment =
             args.payment !== undefined || ctx.mcpReq._meta?.["x402/payment"] !== undefined;
         const key = orderKey(name, args);
-        const { redeemOrder, waitAndRedeem } = redeemers(req, ctx, params, pay, progress);
+        const { redeemOrder, waitAndRedeem, promptAndRedeem } = redeemers(
+            req,
+            ctx,
+            params,
+            pay,
+            progress,
+        );
+        // An order this computer's wallet did not pay stays held on its link for the user to pay
+        const linkPath = async (step: PaymentStep, why?: NotPaid): Promise<RemoteResult> => {
+            orders.holdLink(step.orderId);
+            const line = why === undefined ? undefined : notPaidLine(why);
+            if (urlPrompts(ctx)) return promptAndRedeem(step, quoteIdOf(args), line);
+            if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
+            return paymentStepResult(step, quoteIdOf(args), line === undefined ? [] : [line]);
+        };
         // The same order's link again, since the user can still pay it in their browser
-        const sameLink = (held: PaymentStep): Promise<RemoteResult> =>
-            linkPath(held, quoteIdOf(args), ctx, orders);
+        const sameLink = (held: PaymentStep): Promise<RemoteResult> => linkPath(held);
         const linkReturn = ctx.mcpReq.requestState();
         if (isLinkState(linkReturn)) {
             const link = readLinkState(linkReturn, name, deps.now());
@@ -525,7 +614,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (why !== null) {
             deps.log.warn("pay link refused", { orderId: paid.orderId, why });
             if (linkChecks.has(why)) return result;
-            return linkPath(paid, quoteIdOf(args), ctx, orders, {
+            return linkPath(paid, {
                 kind: "check",
                 check: why,
                 askedMicros: paid.amountMicros,
@@ -533,9 +622,9 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             });
         }
         if (orders.tried(paid.orderId)) {
-            return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "tried" });
+            return linkPath(paid, { kind: "tried" });
         }
-        if (!pay.payer) return linkPath(paid, quoteIdOf(args), ctx, orders);
+        if (!pay.payer) return linkPath(paid);
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
         // The outcome is recorded as it lands, even when this call is already gone
@@ -569,7 +658,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
             if (outcome.kind === "paid") return redeem();
             if (outcome.kind === "unknown" || spent(outcome)) return reread(outcome);
-            return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "outcome", outcome });
+            return linkPath(paid, { kind: "outcome", outcome });
         }
 
         function redeem(): Promise<RemoteResult> {
@@ -584,7 +673,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             if (state === "paid") return redeem();
             // The order stays tried, so pay is never started for it again
             if (state === "unpaid") {
-                return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "outcome", outcome });
+                return linkPath(paid, { kind: "outcome", outcome });
             }
             if (state === "settling") return waitAndRedeem(paid, false);
             if (state === "review") {

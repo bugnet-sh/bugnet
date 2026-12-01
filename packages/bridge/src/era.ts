@@ -16,7 +16,7 @@ function record(v: unknown): Record<string, unknown> | undefined {
         : undefined;
 }
 
-// A 2025 server answers server/discover with method not found, and Claude Code then sends initialize
+// A 2025 server answers server/discover with method not found, so Claude Code sends initialize
 export function refusesProbe(message: JSONRPCMessage): boolean {
     const m = message as { id?: unknown; method?: unknown; params?: unknown };
     if (m.method !== "server/discover" || m.id === undefined) return false;
@@ -26,7 +26,7 @@ export function refusesProbe(message: JSONRPCMessage): boolean {
     return elicitation !== undefined && "url" in elicitation;
 }
 
-// The stdio transport as serveStdio uses it, answering Claude Code's probe before serveStdio sees it
+// The stdio transport for serveStdio, which answers Claude Code's probe before serveStdio sees it
 export function legacyForClaudeCode(inner: Transport): Transport {
     const outer: Transport = {
         start: () => inner.start(),

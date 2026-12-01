@@ -16,6 +16,17 @@ export const pollForMs = 600_000;
 // A redeem's first wait is short, so a link the agent never showed comes back to it quickly
 export const firstWaitMs = 20_000;
 export const linkTtlMs = 600_000;
+// The prompt request outlives the watch on the order, which ends it
+export const promptTimeoutMs = pollForMs + 60_000;
+
+export const promptClosedText = "The pay prompt closed without a payment.";
+export const promptTimeoutText =
+    `The pay prompt closed after ${pollForMs / 60_000} minutes ` + "without a payment.";
+
+// One id per order, so every prompt for an order closes with its completion notice
+export function promptId(orderId: string): string {
+    return `bugnet-pay-${orderId}`;
+}
 
 // An empty elicitation object means form only, as the SDK reads it
 export function canElicitUrl(caps: ClientCapabilities | undefined): boolean {
