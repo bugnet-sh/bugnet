@@ -179,13 +179,17 @@ describe("service lines", () => {
     });
     it.each(refused)("refuses the shared path vector $path", ({ path }) => {
         expect(pathRefused(path)).toBe(true);
-        if (path.startsWith("/")) {
+    });
+    // Only a vector that starts with a slash makes a URL with that path
+    it.each(refused.filter((v) => v.path.startsWith("/")))(
+        "refuses the shared path vector $path in a service line",
+        ({ path }) => {
             expect(parseServiceLine(line(`https://agent402.tools${path}`), limits)).toMatchObject({
                 ok: false,
                 refusal: "malformed",
             });
-        }
-    });
+        },
+    );
     it.each(passed)("passes the shared path vector $path", ({ path }) => {
         expect(pathRefused(path)).toBe(false);
         expect(parseServiceLine(line(`https://agent402.tools${path}`), limits).ok).toBe(true);

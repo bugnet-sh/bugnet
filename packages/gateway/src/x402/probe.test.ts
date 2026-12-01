@@ -564,25 +564,30 @@ interface RecordedProbe {
 const probeRows = x402Fixture("probes.json") as RecordedProbe[];
 
 describe("recorded probes", () => {
-    it.each(probeRows.map((r) => [r.url, r] as const))("%s", async (_url, row) => {
+    const probeOf = (row: RecordedProbe) => {
         const { prober } = setup(
             "",
             async () => new Response(row.body, { status: row.status, headers: row.headers }),
         );
-        const p = await prober.probe(
+        return prober.probe(
             { method: "GET", url: row.url, indexMatch: false },
             testTerms(),
             AbortSignal.timeout(5_000),
         );
-        if (row.expect === "ok") {
-            expect(p).toMatchObject({
-                ok: true,
-                pinnedFrom: "probe",
-                priceMicros: row.priceMicros,
-            });
-        } else {
-            expect(p).toEqual({ ok: false, at, failure: row.expect });
-        }
+    };
+    const rowsOf = (ok: boolean) =>
+        probeRows.filter((r) => (r.expect === "ok") === ok).map((r) => [r.url, r] as const);
+
+    it.each(rowsOf(true))("%s", async (_url, row) => {
+        expect(await probeOf(row)).toMatchObject({
+            ok: true,
+            pinnedFrom: "probe",
+            priceMicros: row.priceMicros,
+        });
+    });
+
+    it.each(rowsOf(false))("%s", async (_url, row) => {
+        expect(await probeOf(row)).toEqual({ ok: false, at, failure: row.expect });
     });
 
     it("holds every failure of the S 5.1 table", () => {
