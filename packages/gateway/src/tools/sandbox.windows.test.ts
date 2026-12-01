@@ -558,6 +558,50 @@ describe("bugnet_start fails closed when the window is not what Payments holds",
         expect(seen.create).toBeUndefined();
     });
 
+    // A Payments that echoes another window than the one ordered
+    function echoing(minutes: number, requirePayment: boolean): TestPayments {
+        const p: TestPayments = testPayments(
+            async (req): Promise<OrderResult> => {
+                const r = await p.dev.order(req);
+                return r.status === "payment_required" || r.status === "paid"
+                    ? ({ ...r, minutes } as OrderResult)
+                    : r;
+            },
+            { requirePayment },
+        );
+        return p;
+    }
+
+    it("refuses a payment step that echoes another window", async () => {
+        const payments = echoing(30, true);
+        const { client, deps, seen } = await setup({ payments });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        );
+        expect(r.isError).toBe(true);
+        expect(r.text).toBe(echoMissing(60));
+        expect(r.structured).toEqual({});
+        expect(seen.create).toBeUndefined();
+    });
+
+    it("abandons a paid answer that echoes another window", async () => {
+        const payments = echoing(30, false);
+        const { client, deps, seen } = await setup({ payments });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            { toolUseId: "toolu_window_other" },
+        );
+        expect(r.text).toBe(paidMissing("toolu_window_other", 60));
+        expect(payments.abandoned).toEqual([
+            { orderId: "toolu_window_other", reason: "window_not_held" },
+        ]);
+        expect(seen.create).toBeUndefined();
+    });
+
     it("refuses the x402 path's payment step the same way", async () => {
         const payments = withoutMinutes(true);
         const { client, deps } = await setup({ payments, x402: true });

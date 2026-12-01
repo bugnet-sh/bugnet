@@ -49,7 +49,11 @@ function windowPrice(req: PricePackageRequest): PackageOption {
 // The gateway as Claude Code reaches it, with a clock each pause moves on
 async function run(
     o: {
-        answer?: (p: TestPayments, req: OrderRequest) => OrderResult | Promise<OrderResult>;
+        answer?: (
+            p: TestPayments,
+            req: OrderRequest,
+            now: number,
+        ) => OrderResult | Promise<OrderResult>;
         price?: (req: PricePackageRequest) => PackageOption;
         impl?: RouterImpl;
         onPrompt?: (p: TestPayments, orderId: string) => void;
@@ -61,7 +65,7 @@ async function run(
     const prices: number[] = [];
     const answer = o.answer;
     const payments: TestPayments = testPayments(
-        answer ? (req) => answer(payments, req) : undefined,
+        answer ? (req) => answer(payments, req, clock.now) : undefined,
         { requirePayment: true, now: () => clock.now },
     );
     const deps = testDeps({
@@ -182,13 +186,14 @@ describe("a window bought through Claude Code's pay prompt", () => {
     });
 
     it("finishes a window whose payment confirms after the prompt", async () => {
-        let looks = 0;
+        // The prompt waits 5 min, and Payments still confirms the payment 10 s after it closes
+        const confirmed = testNow + 5 * 60_000 + 10_000;
+        let lateLooks = 0;
         const r = await run({
-            answer: (p, req) => {
+            answer: (p, req, now) => {
                 if ("kind" in req && req.kind) return p.dev.order(req);
-                looks += 1;
-                // Settling at the prompt's first two looks, then paid
-                if (looks <= 2) {
+                if (now < confirmed) {
+                    if (now >= testNow + 5 * 60_000) lateLooks += 1;
                     return {
                         status: "refused",
                         orderId: req.orderId,
@@ -201,6 +206,9 @@ describe("a window bought through Claude Code's pay prompt", () => {
             },
         });
         const res = await startWindow(r);
+        expect(r.prompts).toEqual(["Pay $0.01986 USDC to start your Bugnet sandbox"]);
+        // Settling answers came after the prompt closed, so redeemOrder's settle loop finished it
+        expect(lateLooks).toBeGreaterThan(0);
         expect(res.isError).toBe(false);
         expect(res.structured.minutes).toBe(60);
         expect(tokenClaims(r.created[0]?.orderToken ?? "").minutes).toBe(60);
@@ -209,7 +217,7 @@ describe("a window bought through Claude Code's pay prompt", () => {
 
 describe("bugnet_redeem of a windowed order in Claude Code", () => {
     it("prompts again with the window's price and starts the window", async () => {
-        const r = await run();
+        const r = await run({ onPrompt: (p, id) => void p.dev.pay(id) });
         const step = await callTool<{ orderId: string; claim: string; minutes?: number }>(
             r.client,
             "bugnet_start",
@@ -222,7 +230,6 @@ describe("bugnet_redeem of a windowed order in Claude Code", () => {
         );
         expect(step.structured.minutes).toBe(60);
         const id = step.structured.orderId;
-        r.payments.dev.pay(id);
         const res = await asClaudeCode(() =>
             callTool<Record<string, unknown>>(r.client, "bugnet_redeem", {
                 orderId: id,
@@ -230,6 +237,7 @@ describe("bugnet_redeem of a windowed order in Claude Code", () => {
                 quoteId: quoteId(r.deps),
             }),
         );
+        expect(r.prompts).toEqual(["Pay $0.01986 USDC to start your Bugnet sandbox"]);
         expect(res.isError).toBe(false);
         expect(res.structured.minutes).toBe(60);
         expect(tokenClaims(r.created[0]?.orderToken ?? "").minutes).toBe(60);
