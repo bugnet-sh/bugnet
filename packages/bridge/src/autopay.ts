@@ -31,6 +31,7 @@ export const retryMs = 30_000;
 // A deadline this far past the one checked means someone else already extended it
 const movedMs = 60_000;
 const statusTimeoutMs = 30_000;
+const paidTimeTimeoutMs = 10_000;
 const extendTimeoutMs = 150_000;
 const settlingWaitMs = 60_000;
 
@@ -369,8 +370,16 @@ export class Autopay {
         }
         const minutes = orderMinutes(tool, args, result);
         if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
+        // Time paid by hand never reached the ledger, so the sandbox's own paid time counts too
+        let floor = 0;
+        if (tool === "bugnet_extend" && handle !== null) {
+            const paid = await this.paidTime(handle);
+            if (paid === null) return { kind: "refused", reason: "autopay_status" };
+            floor = paid;
+        }
         const task = handle === null ? orderTask(step.orderId) : handleTask(handle);
-        const r = await this.reserve(task, step.orderId, { micros: step.amountMicros, minutes });
+        const ask = { micros: step.amountMicros, minutes };
+        const r = await this.reserve(task, step.orderId, ask, floor);
         if (r.kind !== "cap") return r;
         return { kind: "cap", lines: await this.capLines(r.hit, step, handle) };
     }
@@ -517,6 +526,16 @@ export class Autopay {
             `To let autopay pay it, ${this.raiseText(hit.cap)}.`,
             "The user may still pay this one order by hand at its link.",
         ];
+    }
+
+    // Used and left, from one free status call, or null when it cannot be read
+    private async paidTime(handle: string): Promise<number | null> {
+        const r = await this.call("bugnet_status", { handle }, paidTimeTimeoutMs).catch(() => null);
+        const s = r?.isError ? undefined : (r?.structuredContent as StatusView | undefined);
+        const deadline = typeof s?.deadline === "string" ? Date.parse(s.deadline) : NaN;
+        if (!s || !Number.isFinite(deadline)) return null;
+        this.deadlines.set(handle, deadline);
+        return paidMinutes(s, deadline, this.deps.now());
     }
 
     // The sandbox's deadline as last seen, or as a free status call reads it now

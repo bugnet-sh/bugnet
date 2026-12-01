@@ -894,9 +894,11 @@ describe("the bridge under autopay", () => {
             const kind = tool === "bugnet_extend" ? "extend" : "allowance";
             const id = `ord_${kind}1`;
             const minutes = tool === "bugnet_extend" ? " for 10 min" : "";
+            // An extension counts the sandbox's own 10 paid minutes, an allowance buys no time
+            const paidMin = tool === "bugnet_extend" ? 10 : 0;
             expect(text(r).split("\n").slice(0, 6)).toEqual([
                 `Autopay did not pay order ${id}: it would pass task_usd ($0.003).`,
-                `This task has spent $0.00 for 0 paid min so far, and the order asks ${price}${minutes}.`,
+                `This task has spent $0.00 for ${paidMin} paid min so far, and the order asks ${price}${minutes}.`,
                 `This sandbox ends at ${iso(testNow + 10 * minute)}.`,
                 "To let autopay pay it, raise task_usd in ~/.config/bugnet/mcp.toml (at most 100) " +
                     "and restart the bridge.",
@@ -1101,6 +1103,39 @@ describe("the bridge under autopay", () => {
         expect(await s.tasks.untied(handle)).toBe(true);
         expect((await s.tasks.totals(handleTask(handle))).micros).toBeGreaterThanOrEqual(5e6);
         expect(s.lines.join("")).toContain('"msg":"autopay task not tied"');
+    });
+
+    it("counts the time a sandbox already has when the agent extends it", async () => {
+        // A 120-minute window the user paid by hand, which the task ledger never saw
+        const s = await started({
+            settings: { taskMinutes: 60 },
+            box: { deadline: testNow + 120 * minute },
+        });
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r).split("\n").slice(0, 2)).toEqual([
+            "Autopay did not pay order ord_extend1: it would pass task_hours (1 h).",
+            "This task has spent $0.00 for 120 paid min so far, and the order asks $0.003355 for 10 min.",
+        ]);
+    });
+
+    it("pays nothing for the agent's extension when the sandbox's paid time cannot be read", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.remote.statusFails = 1;
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r).split("\n")[0]).toBe(
+            "The wallet on this computer did not pay: autopay could not read the sandbox's " +
+                "paid time.",
+        );
     });
 
     it("checks the daily cap before the key signs", async () => {
