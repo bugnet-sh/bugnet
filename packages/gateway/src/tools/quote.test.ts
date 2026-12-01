@@ -741,3 +741,119 @@ describe("bugnet_quote's listing", () => {
         expect(props).toEqual(["source", "workload", "entryCommand", "expectedMinutes", "needs"]);
     });
 });
+
+describe("bugnet_quote with payment windows", () => {
+    // The router's window for each option once the floor is 30 minutes, the longest one 120
+    function windowed(init: Init = {}): Init {
+        const base = sized(init);
+        base.options = (base.options ?? []).map((o) => ({
+            ...o,
+            windowMinutes: 30,
+            windowPriceMicros: o.packageId === "small-10m" ? 120_500n : BigInt(o.priceMicros ?? 0),
+            maxWindowMinutes: 120,
+        }));
+        return base;
+    }
+    const on = "[payments]\nwindows = true";
+    const guide =
+        "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
+        "confirmPriceUsd. Extend only if the work runs over, since stopping early refunds nothing.";
+
+    it("leaves text, fields and listing as they were while windows are off", async () => {
+        const plain = await setup(answer(sized()));
+        const r0 = await callTool<Quote>(plain.client, "bugnet_quote", { workload: "tests" });
+        const { client } = await setup(answer(windowed()));
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        expect(r.text).toBe(r0.text);
+        expect(r.structured).toEqual(r0.structured);
+        expect(r.text).toMatch(/\$0\.13 in all with 2 extensions of more-10m/);
+        expect(JSON.stringify(r.structured)).not.toMatch(/window/i);
+        const { tools } = await client.listTools();
+        const t = tools.find((x) => x.name === "bugnet_quote");
+        const props = (t?.inputSchema as { properties: Record<string, object> }).properties;
+        expect(props.expectedMinutes).not.toHaveProperty("description");
+    });
+
+    it("shows a window line in place of the extensions, with the window in each package", async () => {
+        const { client } = await setup(answer(windowed()), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        const q = r.structured;
+        expect(pkg(q, "small-10m")).toEqual(
+            expect.objectContaining({
+                minutes: 10,
+                priceUsd: "$0.05",
+                windowMinutes: 30,
+                windowPriceMicros: 120_500,
+                windowPriceUsd: "$0.1205",
+                maxWindowMinutes: 120,
+                extensionsNeeded: 2,
+            }),
+        );
+        // A window no longer than the package's own minutes is the package itself
+        expect(pkg(q, "small-30m")).not.toHaveProperty("windowMinutes");
+        expect(pkg(q, "small-30m")).not.toHaveProperty("windowPriceUsd");
+        expect(pkg(q, "small-30m").maxWindowMinutes).toBe(120);
+        expect(q.recommended).toEqual({
+            packageId: "small-30m",
+            priceUsd: "$0.12",
+            totalPriceUsd: "$0.12",
+            extensionsNeeded: 0,
+        });
+        const lines = r.text.split("\n");
+        expect(lines).toContain(
+            "- small-10m: 2 vCPU / 2 GiB, 10 min, $0.05 USDC, 30 min in one payment: $0.1205",
+        );
+        expect(lines).toContain("- small-30m: 2 vCPU / 2 GiB, 30 min, $0.12 USDC (recommended)");
+        expect(r.text).not.toMatch(/in all with/);
+        expect(lines.slice(-3)).toEqual([
+            `quoteId (valid 10 min): ${q.quoteId}`,
+            guide,
+            "Tell the user the price and get their go-ahead before bugnet_start.",
+        ]);
+    });
+
+    it("gives the recommended package's window and asks the agent for its whole estimate", async () => {
+        const { client } = await setup(answer(windowed({ recommendedPackageId: "small-10m" })), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 30 });
+        expect(r.structured.recommended).toEqual({
+            packageId: "small-10m",
+            priceUsd: "$0.05",
+            totalPriceUsd: "$0.13",
+            extensionsNeeded: 2,
+            windowMinutes: 30,
+            windowPriceUsd: "$0.1205",
+        });
+        expect(r.text.split("\n")).toContain(
+            "- small-10m: 2 vCPU / 2 GiB, 10 min, $0.05 USDC (recommended), 30 min in one " +
+                "payment: $0.1205",
+        );
+        const { tools } = await client.listTools();
+        const t = tools.find((x) => x.name === "bugnet_quote");
+        const props = (t?.inputSchema as { properties: Record<string, { description?: string }> })
+            .properties;
+        expect(props.expectedMinutes?.description).toBe(
+            "Your estimate of the whole task in minutes, so the quote can price one payment " +
+                "for all of it",
+        );
+    });
+
+    it("keeps the extensions wording and adds no guide when the router gives no window", async () => {
+        const { client } = await setup(answer(sized()), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        expect(r.text).toMatch(/\$0\.13 in all with 2 extensions of more-10m/);
+        expect(r.text).not.toContain(guide);
+        expect(JSON.stringify(r.structured)).not.toMatch(/window/i);
+    });
+
+    it("shows no window for a package without a window price", async () => {
+        const init = windowed();
+        init.options = (init.options ?? []).map((o) =>
+            o.packageId === "small-10m" ? { ...o, windowPriceMicros: 0n } : o,
+        );
+        const { client } = await setup(answer(init), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        expect(pkg(r.structured, "small-10m")).not.toHaveProperty("windowMinutes");
+        expect(r.text).not.toMatch(/in one payment/);
+        expect(r.text).not.toContain(guide);
+    });
+});

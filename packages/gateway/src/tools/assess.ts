@@ -8,6 +8,7 @@ import { failure, ok, withProgress, type Deps, type Register } from "./common.ts
 import {
     buildQuote,
     describeSize,
+    expectedMinutesInput,
     limitQuotes,
     listedNeeds,
     needs,
@@ -18,6 +19,8 @@ import {
     type NeedName,
     type QuoteFloor,
     type QuoteRequest,
+    windowGuide,
+    windowText,
 } from "./quote.ts";
 
 export const assessBudgetMs = 12_000;
@@ -36,7 +39,7 @@ export const assessDescription =
     "as source, planned commands, and the user's os, arch, RAM and GPU when known. Fetched " +
     "files are never returned, only short findings. It charges nothing and starts nothing.";
 
-function assessInput(ssh: boolean) {
+function assessInput(ssh: boolean, windows: boolean) {
     return z.object({
         task: z.string().max(2000).optional().describe("What the user wants, in their words"),
         source: z
@@ -61,7 +64,7 @@ function assessInput(ssh: boolean) {
             .optional()
             .describe("The user's machine, when known"),
         workload: z.enum(workloads).optional(),
-        expectedMinutes: z.number().int().min(1).max(1440).optional(),
+        expectedMinutes: expectedMinutesInput(windows),
         needs: z
             .array(z.enum(listedNeeds(ssh)))
             .max(8)
@@ -139,8 +142,15 @@ function quoteLines(quote: BuiltQuote | null, opts: RenderOptions): string[] {
         const size = pkg ? `, ${describeSize(pkg)}, ${pkg.minutes} min` : "";
         const why = rec.why ? `, because ${rec.why}` : "";
         const n = rec.extensionsNeeded;
-        const total =
-            n > 0 ? `, ${rec.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}` : "";
+        const window =
+            rec.windowMinutes !== undefined && rec.windowPriceUsd !== undefined
+                ? windowText(rec.windowMinutes, rec.windowPriceUsd)
+                : null;
+        const total = window
+            ? `, ${window}`
+            : n > 0
+              ? `, ${rec.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}`
+              : "";
         lines.push(
             `Recommended package: ${rec.packageId}${size}, ${rec.priceUsd} USDC${total}${why}.`,
         );
@@ -157,6 +167,7 @@ function quoteLines(quote: BuiltQuote | null, opts: RenderOptions): string[] {
     }
     for (const w of q.warnings) lines.push(`Warning: ${w}.`);
     if (open.length > 0) lines.push(`quoteId (valid ${opts.ttlMinutes ?? 10} min): ${q.quoteId}`);
+    if (open.length > 0 && rec?.windowMinutes !== undefined) lines.push(windowGuide);
     return lines;
 }
 
@@ -293,7 +304,7 @@ export const registerAssessTool: Register = (server, deps) => {
         {
             title: "Check whether to use a Bugnet sandbox (free)",
             description: assessDescription,
-            inputSchema: assessInput(deps.config.tools.ssh),
+            inputSchema: assessInput(deps.config.tools.ssh, deps.config.payments.windows),
             annotations: { readOnlyHint: true, openWorldHint: true },
             _meta: { "anthropic/alwaysLoad": true },
         },

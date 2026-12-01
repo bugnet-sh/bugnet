@@ -130,9 +130,31 @@ export interface PackageView extends QuotedPackage {
     extensionPackageId?: string;
     totalPriceMicros: number;
     totalPriceUsd: string;
+    // With [payments] windows on, a window longer than the package's own minutes and its price
+    windowMinutes?: number;
+    windowPriceMicros?: number;
+    windowPriceUsd?: string;
+    maxWindowMinutes?: number;
 }
 
-function packageView(o: PackageOption, sized: boolean): PackageView {
+// The window one payment buys, shown only when it is longer than the package and has a price
+function windowView(o: PackageOption, windows: boolean): Partial<PackageView> {
+    if (!windows) return {};
+    const longer = o.windowMinutes > o.minutes && o.windowPriceMicros > 0n;
+    const price = Number(o.windowPriceMicros);
+    return {
+        ...(longer
+            ? {
+                  windowMinutes: o.windowMinutes,
+                  windowPriceMicros: price,
+                  windowPriceUsd: usd(price),
+              }
+            : {}),
+        ...(o.maxWindowMinutes > 0 ? { maxWindowMinutes: o.maxWindowMinutes } : {}),
+    };
+}
+
+function packageView(o: PackageOption, sized: boolean, windows: boolean): PackageView {
     const total = sized && o.totalPriceMicros > 0n ? Number(o.totalPriceMicros) : null;
     const p = quoted(o);
     return {
@@ -146,8 +168,17 @@ function packageView(o: PackageOption, sized: boolean): PackageView {
         ...(sized && o.extensionPackageId ? { extensionPackageId: o.extensionPackageId } : {}),
         totalPriceMicros: total ?? p.priceMicros,
         totalPriceUsd: usd(total ?? p.priceMicros),
+        ...windowView(o, windows),
     };
 }
+
+export function windowText(minutes: number, priceUsd: string): string {
+    return `${minutes} min in one payment: ${priceUsd}`;
+}
+
+export const windowGuide =
+    "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
+    "confirmPriceUsd. Extend only if the work runs over, since stopping early refunds nothing.";
 
 /* Gateway sizing */
 
@@ -286,6 +317,8 @@ export interface Recommended {
     totalPriceUsd: string;
     extensionsNeeded: number;
     why?: string;
+    windowMinutes?: number;
+    windowPriceUsd?: string;
 }
 
 export interface BuiltQuote {
@@ -351,6 +384,9 @@ function recommendation(
         totalPriceUsd: v.totalPriceUsd,
         extensionsNeeded: v.extensionsNeeded,
         ...(why ? { why } : {}),
+        ...(v.windowMinutes !== undefined && v.windowPriceUsd !== undefined
+            ? { windowMinutes: v.windowMinutes, windowPriceUsd: v.windowPriceUsd }
+            : {}),
     });
     if (est.basis !== EstimateBasis.UNSPECIFIED) {
         const pick = available.find((v) => v.id === est.recommendedPackageId);
@@ -376,10 +412,12 @@ function packageLine(p: PackageView, rec: Recommended | null): string {
             : "";
     const n = p.extensionsNeeded;
     const extended =
-        n > 0
-            ? `, ${p.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}` +
-              (p.extensionPackageId ? ` of ${p.extensionPackageId}` : "")
-            : "";
+        p.windowMinutes !== undefined && p.windowPriceUsd !== undefined
+            ? `, ${windowText(p.windowMinutes, p.windowPriceUsd)}`
+            : n > 0
+              ? `, ${p.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}` +
+                (p.extensionPackageId ? ` of ${p.extensionPackageId}` : "")
+              : "";
     return (
         `- ${p.id}: ${describeSize(p)}, ${p.minutes} min, ${p.priceUsd} USDC` +
         (rec?.packageId === p.id ? " (recommended)" : "") +
@@ -444,7 +482,7 @@ export async function buildQuote(
     const floor = floorView(est);
     const gpuAsked = requirements.gpu || floor?.gpu === "recommended" || floor?.gpu === "required";
     const views = est.options
-        .map((o) => packageView(o, floor !== null))
+        .map((o) => packageView(o, floor !== null, deps.config.payments.windows))
         // GPU packages only crowd a quote that asks for no GPU
         .filter((v) => gpuAsked || v.gpuCount === 0)
         .map((v) =>
@@ -510,6 +548,7 @@ export async function buildQuote(
         floor ? `Sizing: ${floorText(floor)}.` : "",
         ...warnings.map((w) => `Warning: ${w}.`),
         startable ? `quoteId (valid ${ttl} min): ${quoteId}` : "",
+        available.some((v) => v.windowMinutes !== undefined) ? windowGuide : "",
         startable ? "Tell the user the price and get their go-ahead before bugnet_start." : "",
     ]
         .filter(Boolean)
@@ -572,7 +611,16 @@ export function quoteFailure(e: unknown, what: string) {
 
 const entryCommandBytes = 1000;
 
-export function quoteInput(ssh = true) {
+// Described only with [payments] windows on, since no window can be bought while they are off
+export const expectedMinutesWords =
+    "Your estimate of the whole task in minutes, so the quote can price one payment for all of it";
+
+export function expectedMinutesInput(windows: boolean) {
+    const field = z.number().int().min(1).max(1440).optional();
+    return windows ? field.describe(expectedMinutesWords) : field;
+}
+
+export function quoteInput(ssh = true, windows = false) {
     return z.object({
         source: z
             .string()
@@ -586,7 +634,7 @@ export function quoteInput(ssh = true) {
             .refine((s) => Buffer.byteLength(s) <= entryCommandBytes, "at most 1,000 bytes")
             .optional()
             .describe("The command you plan to run, read for sizing, never run"),
-        expectedMinutes: z.number().int().min(1).max(1440).optional(),
+        expectedMinutes: expectedMinutesInput(windows),
         needs: z
             .array(z.enum(listedNeeds(ssh)))
             .max(8)
@@ -617,7 +665,7 @@ export const registerQuoteTool: Register = (server, deps) => {
         {
             title: "Quote a Bugnet sandbox (free)",
             description: quoteDescription(deps),
-            inputSchema: quoteInput(deps.config.tools.ssh),
+            inputSchema: quoteInput(deps.config.tools.ssh, deps.config.payments.windows),
             annotations: { readOnlyHint: true, openWorldHint: false },
         },
         async (args, ctx) => {

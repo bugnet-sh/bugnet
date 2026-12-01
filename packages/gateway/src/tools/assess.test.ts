@@ -366,6 +366,88 @@ describe("bugnet_assess with the router's estimator", () => {
         expect(text).toMatch(/^Warning: The model is gated\.$/m);
     });
 
+    // gpu-l lasts 30 minutes, and the 90-minute floor takes two extensions or one 90-minute window
+    const longer = (window: boolean) =>
+        floored({
+            options: [
+                {
+                    ...option("gpu-l", 1_800_000n, 1, 65536, 200),
+                    fits: true,
+                    extensionsNeeded: 2,
+                    extensionPackageId: "gpu-l-more",
+                    totalPriceMicros: 5_400_000n,
+                    ...(window
+                        ? {
+                              windowMinutes: 90,
+                              windowPriceMicros: 5_350_000n,
+                              maxWindowMinutes: 110,
+                          }
+                        : {}),
+                },
+            ],
+        });
+
+    async function assessLonger(router: RouterImpl, toml = "") {
+        const { client } = await connect(router, {}, assessment, toml);
+        const r = (await client.callTool({
+            name: "bugnet_assess",
+            arguments: { source: "black-forest-labs/FLUX.1-schnell", expectedMinutes: 90 },
+        })) as Result;
+        const text = r.content.map((c) => c.text).join("\n");
+        const { tools } = await client.listTools();
+        const t = tools.find((x) => x.name === "bugnet_assess");
+        const props = (t?.inputSchema as { properties: Record<string, { description?: string }> })
+            .properties;
+        return { r, text, expectedMinutes: props.expectedMinutes };
+    }
+
+    it("says nothing of windows while they are off", async () => {
+        const plain = await assessLonger({ estimate: () => longer(false) });
+        const off = await assessLonger({ estimate: () => longer(true) });
+        expect(off.text).toBe(plain.text);
+        expect(off.r.structuredContent).toEqual(plain.r.structuredContent);
+        expect(off.text).toMatch(
+            /^Recommended package: gpu-l, 4 vCPU \/ 64 GiB \/ 1 GPU, 30 min, \$1\.80 USDC, \$5\.40 in all with 2 extensions\.$/m,
+        );
+        expect(off.text).not.toMatch(/window/);
+        expect(off.expectedMinutes).not.toHaveProperty("description");
+    });
+
+    it("gives the recommended package's window with windows on", async () => {
+        const on = await assessLonger(
+            { estimate: () => longer(true) },
+            "[payments]\nwindows = true",
+        );
+        const lines = on.text.split("\n");
+        expect(lines).toContain(
+            "Recommended package: gpu-l, 4 vCPU / 64 GiB / 1 GPU, 30 min, $1.80 USDC, 90 min in " +
+                "one payment: $5.35.",
+        );
+        expect(on.text).not.toMatch(/in all with/);
+        const quoteAt = lines.findIndex((l) => l.startsWith("quoteId (valid 10 min): "));
+        expect(lines[quoteAt + 1]).toBe(
+            "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
+                "confirmPriceUsd. Extend only if the work runs over, since stopping early refunds " +
+                "nothing.",
+        );
+        const quote = on.r.structuredContent?.quote as unknown as BuiltQuote["structured"];
+        expect(quote.recommended).toEqual(
+            expect.objectContaining({ windowMinutes: 90, windowPriceUsd: "$5.35" }),
+        );
+        expect(quote.packages[0]).toEqual(
+            expect.objectContaining({
+                windowMinutes: 90,
+                windowPriceMicros: 5_350_000,
+                windowPriceUsd: "$5.35",
+                maxWindowMinutes: 110,
+            }),
+        );
+        expect(on.expectedMinutes?.description).toBe(
+            "Your estimate of the whole task in minutes, so the quote can price one payment " +
+                "for all of it",
+        );
+    });
+
     it("keeps the assessor's sizing for what the router's floor leaves unknown", async () => {
         const { client } = await connect({
             estimate: () =>
