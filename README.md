@@ -302,8 +302,8 @@ Paid tools ask you first, and so does moving a file between your computer and a 
 | Tool                      | What it does                                                            | Cost           |
 | ------------------------- | ----------------------------------------------------------------------- | -------------- |
 | `bugnet_assess`           | Checks a repo, model or script and says if a sandbox fits, and why      | Free           |
-| `bugnet_quote`            | Prices the sandbox sizes that fit the work                              | Free           |
-| `bugnet_start`            | Pays for a sandbox and starts it                                        | Paid, asks you |
+| `bugnet_quote`            | Prices the sandbox sizes that fit the work, and the minutes it needs    | Free           |
+| `bugnet_start`            | Pays for a sandbox and its minutes in one payment, and starts it        | Paid, asks you |
 | `bugnet_status`           | Shows the state, time left, extension prices and where the repo is      | Free           |
 | `bugnet_stop`             | Deletes the sandbox and everything in it                                | Free           |
 | `bugnet_exec`             | Runs a shell command and returns its exit code and last output          | Free           |
@@ -312,7 +312,7 @@ Paid tools ask you first, and so does moving a file between your computer and a 
 | `bugnet_list_files`       | Lists a folder                                                          | Free           |
 | `bugnet_read_file`        | Reads up to 256 KiB of a file per call                                  | Free           |
 | `bugnet_write_file`       | Writes a file of up to 256 KiB                                          | Free           |
-| `bugnet_extend`           | Pays for more time                                                      | Paid, asks you |
+| `bugnet_extend`           | Pays for more time when the work runs over                              | Paid, asks you |
 | `bugnet_redeem`           | Finishes an order paid at its pay link: starts the sandbox or adds time | Free           |
 | `bugnet_fetch_source`     | Puts the GitHub repo from the quote into the sandbox                    | Free           |
 | `bugnet_preview`          | Makes an HTTPS link to a web app running in the sandbox                 | Free           |
@@ -362,6 +362,13 @@ paid order that starts no sandbox within 30 minutes is refunded.
 in USDC, quoted live. `bugnet_assess` and `bugnet_quote` show the quoted price for free before
 anything is paid, and `bugnet_status` shows what more time costs. Stopping early does not refund
 the unused time. A small sandbox for ten minutes costs at most a few cents.
+
+**Paying for the whole task.** Your agent passes its estimate of the whole task in minutes to
+`bugnet_assess` or `bugnet_quote`. Where the server sells longer windows, the quote shows one,
+such as `60 min in one payment` with its price, and `bugnet_start` with `minutes` buys it in one
+payment and one approval. Otherwise each payment buys the package's own minutes, and
+`bugnet_extend` adds more. Since stopping early refunds nothing, the agent buys its best
+estimate, not a padded one, and extends only if the work runs over.
 
 **The approval click.** The three paid tools, `bugnet_start`, `bugnet_extend` and
 `bugnet_x402_budget`, are marked as tools a person must approve. Claude Code asks you before every

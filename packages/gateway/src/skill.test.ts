@@ -77,6 +77,27 @@ describe.each(copies)("the run-in-sandbox skill in $path", ({ path, prefix }) =>
         expect(s).not.toMatch(/\b(acmebox|cloudvm)\b/i);
     });
 
+    it("has the agent estimate the whole task and buy that window in one payment", async () => {
+        const s = flat(skill);
+        expect(s).toContain("your estimate of the whole task in minutes as `expectedMinutes`");
+        expect(s).toContain("`<W> min in one payment: $X`, also pass `minutes` W");
+        expect(s).toContain(
+            "Stopping early refunds nothing, so buy your best estimate, not a padded one, and " +
+                "extend with `bugnet_extend` only if the work runs over.",
+        );
+        const client = await connectTools(
+            testDeps({ config: testConfig("[payments]\nwindows = true") }),
+        );
+        const { tools } = await client.listTools();
+        const props = (n: string) =>
+            Object.keys(
+                (tools.find((t) => t.name === n)?.inputSchema as { properties?: object })
+                    .properties ?? {},
+            );
+        expect(props("bugnet_start")).toContain("minutes");
+        expect(props("bugnet_assess")).toContain("expectedMinutes");
+    });
+
     it("names only tools and arguments the gateway registers", async () => {
         const client = await connectTools(
             testDeps({ config: testConfig("[x402]\nenabled = true") }),

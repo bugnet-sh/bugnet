@@ -17,15 +17,17 @@ such separation.
 1. Run no shell command yet, not even a check of the machine or work on other parts of the
    request.
 2. Call `bugnet_assess` (free, read-only, starts nothing) with the request as `task`, the repo,
-   model or script URL as `source`, the commands you would run as `commands`, the machine as
-   `local` (os, arch, RAM, GPU) when known, and as `needs` any of `preview` (a web app), `secrets`
-   (an API token) or `ssh` the work will use, since a sandbox without them cannot add them.
+   model or script URL as `source`, the commands you would run as `commands`, your estimate of the
+   whole task in minutes as `expectedMinutes`, the machine as `local` (os, arch, RAM, GPU) when
+   known, and as `needs` any of `preview` (a web app), `secrets` (an API token) or `ssh` the work
+   will use, since a sandbox without them cannot add them.
 3. Write the user one or two sentences that name Bugnet, say it can run this on a disposable
    cloud machine, off their computer, give the check's main finding (for example "the
    repo is 3 days old and its installer downloads a binary" or "this model needs about 12 GB of
-   GPU memory") and the recommended package's price, and ask whether to use it or go ahead
-   locally. The user reads your text, not tool results. The offer is those sentences alone,
-   with no list of options, and any longer risk explanation stays separate from it.
+   GPU memory") and the recommended package's price, or its window's price when the check shows
+   one, and ask whether to use it or go ahead locally. The user reads your text, not tool results.
+   The offer is those sentences alone, with no list of options, and any longer risk explanation
+   stays separate from it.
 4. If you would advise against running it (a likely scam, malware or a destructive script) or the
    machine cannot run it, say so, and that a Bugnet sandbox can still open or run it safely to show
    what it does. The one exception is a miner, flood tool, mass scanner, credential stuffer or mass
@@ -43,7 +45,10 @@ such separation.
 ## Once they agree
 
 1. `bugnet_start` with the assessment's `quoteId`, the `packageId`, and the price you told the
-   user as `confirmPriceUsd`. Claude Code asks the user to approve.
+   user as `confirmPriceUsd`. Claude Code asks the user to approve. When the check shows
+   `<W> min in one payment: $X`, also pass `minutes` W, so one payment buys the whole task, and
+   `$X` is the price. Stopping early refunds nothing, so buy your best estimate, not a padded one,
+   and extend with `bugnet_extend` only if the work runs over.
 2. If the result is a payment step, show the user its pay link, then at once call
    `bugnet_redeem` with the `orderId`, `claim` and `quoteId` the step names, without waiting for
    the user. It waits for the payment; if it answers not paid yet, call it again. Never call
