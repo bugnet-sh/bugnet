@@ -95,9 +95,7 @@ import {
     retryCall,
     type PaidRetry,
 } from "./orders.ts";
-import { takesUrlPrompts } from "../request.ts";
-import { waitWithPrompt } from "./payprompt.ts";
-import { redeemOrder } from "./redeem.ts";
+import { promptsForPay, redeemWithPrompt } from "./redeem.ts";
 import {
     endedAnswer,
     paidLine,
@@ -838,21 +836,15 @@ export const registerSandboxTools: Register = (server, deps) => {
                     });
                 }
                 if (order.status === "payment_required") {
-                    // A client that shows a pushed URL prompt gets the link at once, and the call waits
                     const held = order.claim ?? args.claim;
-                    if (payment === undefined && held !== undefined && takesUrlPrompts()) {
-                        const id = order.orderId;
-                        await waitWithPrompt(deps, server, ctx, order, () =>
-                            deps.payments.order(
-                                { orderId: id, claim: held },
-                                AbortSignal.timeout(10_000),
-                            ),
-                        );
-                        return await redeemOrder(
+                    if (promptsForPay(payment, held)) {
+                        return await redeemWithPrompt(
                             deps,
+                            server,
                             ctx,
-                            { orderId: id, claim: held, quoteId: args.quoteId },
-                            { wait: false, prompt: "shown" },
+                            order,
+                            { orderId: order.orderId, claim: held, quoteId: args.quoteId },
+                            "start",
                         );
                     }
                     return paymentRequiredResult(order, {

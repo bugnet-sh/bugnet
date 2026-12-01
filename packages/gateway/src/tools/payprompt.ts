@@ -1,13 +1,16 @@
 // The pay link as a URL prompt the client shows mid-call, held open until the payment lands
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { usd } from "../money.ts";
-import type { AwaitingPayment, OrderResult } from "../payments/port.ts";
+import type { AwaitingPayment, OrderKind, OrderResult } from "../payments/port.ts";
 import { extendToolCall, toolCallSignal } from "../request.ts";
 import { withProgress, type Deps } from "./common.ts";
 
 // The pause between two looks at an order the user is paying
 export const payLookMs = 3_000;
+// What one look at the order may take, after which the next look tries again
+const lookMs = 10_000;
 
 // The amount of the first x402 option, read without trusting the payload's shape
 function stepPrice(r: AwaitingPayment): string | null {
@@ -23,8 +26,21 @@ export function payLine(r: AwaitingPayment): string {
     return price ? `Pay ${price} USDC here: ${r.payUrl}` : `Pay here: ${r.payUrl}`;
 }
 
+// A prompt shown again for the same order is a new elicitation, so each showing has its own id
 export function promptId(orderId: string): string {
-    return `bugnet-pay-${orderId}`;
+    return `bugnet-pay-${orderId}-${randomBytes(4).toString("hex")}`;
+}
+
+const purposes: Readonly<Record<OrderKind, string>> = {
+    start: "to start your Bugnet sandbox",
+    extend: "to add time to your Bugnet sandbox",
+    allowance: "to fund x402 calls in your Bugnet sandbox",
+};
+
+// The prompt's words for the order, from the tool that made it or Payments' own kind
+function purpose(order: AwaitingPayment, kind: OrderKind | null): string {
+    const k = kind ?? order.kind;
+    return k !== undefined && Object.hasOwn(purposes, k) ? purposes[k] : "for your Bugnet sandbox";
 }
 
 function awaitingPayment(order: OrderResult): boolean {
@@ -40,7 +56,7 @@ function trustUrlPrompts(server: McpServer): void {
     s._clientCapabilities = { ...s._clientCapabilities, elicitation: { url: {} } };
 }
 
-function showPrompt(ctx: ServerContext, order: AwaitingPayment): void {
+function showPrompt(ctx: ServerContext, order: AwaitingPayment, id: string, why: string): void {
     const price = stepPrice(order);
     // The answer goes to another stateless call, so only the payment itself is waited on
     ctx.mcpReq
@@ -48,21 +64,21 @@ function showPrompt(ctx: ServerContext, order: AwaitingPayment): void {
             method: "elicitation/create",
             params: {
                 mode: "url",
-                elicitationId: promptId(order.orderId),
+                elicitationId: id,
                 url: order.payUrl,
-                message: `Pay ${price ? `${price} USDC` : "in USDC"} to start your Bugnet sandbox`,
+                message: `Pay ${price ? `${price} USDC` : "in USDC"} ${why}`,
             },
         })
         .catch(() => {});
 }
 
 // Closes the client's prompt, which otherwise waits for this word after the user opened the link
-async function closePrompt(server: McpServer, ctx: ServerContext, orderId: string): Promise<void> {
+async function closePrompt(server: McpServer, ctx: ServerContext, id: string): Promise<void> {
     trustUrlPrompts(server);
     await ctx.mcpReq
         .notify({
             method: "notifications/elicitation/complete",
-            params: { elicitationId: promptId(orderId) },
+            params: { elicitationId: id },
         })
         .catch(() => {});
 }
@@ -73,16 +89,20 @@ export async function waitWithPrompt(
     server: McpServer,
     ctx: ServerContext,
     order: AwaitingPayment,
-    look: () => Promise<OrderResult>,
+    claim: string,
+    kind: OrderKind | null,
 ): Promise<OrderResult> {
     const wait = deps.config.limits.pay_wait;
     extendToolCall(wait + deps.config.limits.tool_budget);
-    showPrompt(ctx, order);
+    const id = promptId(order.orderId);
+    showPrompt(ctx, order, id, purpose(order, kind));
     const until = deps.now() + wait;
     const pause =
         deps.sleep ??
         ((ms: number, signal: AbortSignal | undefined) =>
             sleep(ms, undefined, signal ? { signal } : {}));
+    const look = () =>
+        deps.payments.order({ orderId: order.orderId, claim }, AbortSignal.timeout(lookMs));
     let current: OrderResult = order;
     await withProgress(
         ctx,
@@ -105,7 +125,7 @@ export async function waitWithPrompt(
         },
         { now: true },
     );
-    await closePrompt(server, ctx, order.orderId);
+    await closePrompt(server, ctx, id);
     // What follows the payment gets a whole tool budget of its own
     extendToolCall(deps.config.limits.tool_budget);
     return current;

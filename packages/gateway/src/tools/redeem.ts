@@ -1,10 +1,16 @@
 // Finishes an order paid outside the MCP client, keeping nothing between calls
 import { setTimeout as sleep } from "node:timers/promises";
-import type { CallToolResult, ServerContext } from "@modelcontextprotocol/server";
+import type { CallToolResult, McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { X402ServiceInfo } from "../gen/bugnet/router/v1/router_pb.ts";
-import type { ClaimOrderRequest, OrderResult, PaidAllowanceOrder } from "../payments/port.ts";
-import { toolCallSignal } from "../request.ts";
+import type {
+    AwaitingPayment,
+    ClaimOrderRequest,
+    OrderKind,
+    OrderResult,
+    PaidAllowanceOrder,
+} from "../payments/port.ts";
+import { takesUrlPrompts, toolCallSignal } from "../request.ts";
 import { GatewayError } from "../router.ts";
 import { QuoteError, verifyQuote, type QuoteClaims } from "../quote.ts";
 import { indexOf } from "../x402/index.ts";
@@ -44,7 +50,7 @@ import {
     retryCall,
     type PaymentStepContext,
 } from "./orders.ts";
-import { payLine } from "./payprompt.ts";
+import { payLine, waitWithPrompt } from "./payprompt.ts";
 import { placeReserveMs, startPaid } from "./sandbox.ts";
 
 export const redeemInput = z.object({
@@ -186,9 +192,28 @@ export interface RedeemOptions {
     prompt?: PaymentStepContext["prompt"];
 }
 
-// Finishes an order by its claim, for bugnet_redeem and for a bugnet_start that showed a pay prompt
+// A client that shows a pushed URL prompt gets the link as one, unless the call carried a payment
+export function promptsForPay(payment: unknown, claim: string | undefined): claim is string {
+    return payment === undefined && claim !== undefined && takesUrlPrompts();
+}
+
+// Shows the pay prompt, waits for the payment and finishes the order in the same call
+export async function redeemWithPrompt(
+    deps: Deps,
+    server: McpServer,
+    ctx: ServerContext,
+    order: AwaitingPayment,
+    args: RedeemArgs,
+    kind: OrderKind | null,
+): Promise<CallToolResult> {
+    await waitWithPrompt(deps, server, ctx, order, args.claim, kind);
+    return redeemOrder(deps, server, ctx, args, { wait: false, prompt: "shown" });
+}
+
+// Finishes an order by its claim, for bugnet_redeem and for a paid tool that showed a pay prompt
 export async function redeemOrder(
     deps: Deps,
+    server: McpServer,
     ctx: ServerContext,
     args: RedeemArgs,
     opts: RedeemOptions = { wait: true },
@@ -334,6 +359,6 @@ export const registerRedeemTool: Register = (server, deps) => {
             },
             // The wallet signature was the payment approval, so this tool asks for none
         },
-        async (args, ctx) => redeemOrder(deps, ctx, args),
+        async (args, ctx) => redeemOrder(deps, server, ctx, args),
     );
 };
