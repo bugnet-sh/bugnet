@@ -51,7 +51,7 @@ import {
     unpaidText,
     afterPaymentText,
     withAfterPayment,
-    type PaidOrders,
+    PaidOrders,
     type PublicOrderState,
 } from "./orders.ts";
 import {
@@ -123,22 +123,21 @@ function noteStarted(
     req: CallToolRequest,
     result: RemoteResult,
     started: Set<string>,
-    relayed: Set<string>,
+    owns: (orderId: string) => boolean,
+    fresh: boolean,
 ): string | null {
     const tool = req.params.name;
     if ((tool !== "bugnet_start" && tool !== "bugnet_redeem") || isInputRequiredResult(result)) {
         return null;
     }
     const r = result as CallToolResult;
-    const due = paymentRequired(r);
-    const orderId = (r.structuredContent as { orderId?: unknown } | undefined)?.orderId;
-    if (tool === "bugnet_start" && due && typeof orderId === "string") relayed.add(orderId);
-    // The handle follows the order, so an order or payment the agent named may be anyone's sandbox
-    const args = (req.params.arguments ?? {}) as { orderId?: unknown; payment?: unknown };
-    const own =
-        typeof args.orderId === "string"
-            ? relayed.has(args.orderId)
-            : tool === "bugnet_start" && args.orderId === undefined && args.payment === undefined;
+    // The handle follows the order redeemed, which a held or named order may make anyone's
+    const answered = (r.structuredContent as { orderId?: unknown } | undefined)?.orderId;
+    const named = (req.params.arguments as { orderId?: unknown } | undefined)?.orderId;
+    const redeemed =
+        typeof answered === "string" ? answered : typeof named === "string" ? named : null;
+    // A fresh start forwards only an order of this bridge's own, so with no order named it is ours
+    const own = redeemed === null ? fresh : owns(redeemed);
     const handle = (r.structuredContent as { handle?: unknown } | undefined)?.handle;
     if (own && !r.isError && typeof handle === "string" && handlePattern.test(handle)) {
         started.add(handle);
@@ -306,8 +305,23 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             canElicitUrl(clientCapabilities(ctx))
         );
     };
-    // Orders whose payment step this bridge passed on, the only ones a start may name as its own
-    const relayed = new Set<string>();
+    // Without pay no order is held or swapped, so a fresh start's own order is kept here instead
+    const ownOrders = deps.pay?.orders ?? new PaidOrders(deps.now);
+    // Only a start that named no order and carried no payment gets an order of this bridge's own
+    const freshStart = (req: CallToolRequest, ctx: ServerContext): boolean => {
+        const args = (req.params.arguments ?? {}) as { orderId?: unknown; payment?: unknown };
+        return (
+            req.params.name === "bugnet_start" &&
+            args.orderId === undefined &&
+            args.payment === undefined &&
+            ctx.mcpReq._meta?.["x402/payment"] === undefined
+        );
+    };
+    const markOwnFrom = (result: RemoteResult): void => {
+        if (isInputRequiredResult(result)) return;
+        const id = ((result as CallToolResult).structuredContent as { orderId?: unknown })?.orderId;
+        if (typeof id === "string") ownOrders.markOwn(id);
+    };
 
     let relist: NodeJS.Timeout | undefined;
     // After a listing without the gateway's tools, keep trying and tell the client once it works
@@ -624,10 +638,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         }
         let held: PaymentStep | undefined;
         let forwarded = params;
+        const fresh = freshStart(req, ctx);
         let holding =
             !ownPayment && args.orderId === undefined && key !== null
                 ? orders.heldFor(key)
                 : undefined;
+        // A start held for an order this bridge did not open is never used for a fresh call
+        if (name === "bugnet_start" && holding && !orders.isOwn(holding.orderId)) {
+            holding = undefined;
+        }
         // A call that waited on a pay never opens an order, the held one is all it may use
         let waited = false;
         if (holding?.state === "paying") {
@@ -680,17 +699,10 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 : undefined;
         const mine = named?.state !== "paying" ? named : undefined;
         const settling: PaymentStep | undefined = held ?? mine;
+        // The one place an order becomes this bridge's own, the gateway having opened it for us
+        if (fresh && held === undefined) markOwnFrom(result);
         if (!step) return settling ? settle(orders, result, settling, ctx.mcpReq.signal) : result;
         const paid: PaymentStep = step;
-        // Only an order this bridge opened, or already passed on, makes its sandbox this bridge's
-        const ownOrder =
-            (args.orderId === undefined && held === undefined) ||
-            relayed.has(paid.orderId) ||
-            deps.autopay?.opened(paid.orderId) === true;
-        if (name === "bugnet_start" && ownOrder) {
-            relayed.add(paid.orderId);
-            deps.autopay?.noteOpened(paid.orderId);
-        }
         const confirmed = priceMicros(args.confirmPriceUsd);
         const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };
         const allowance = isAllowanceOrder(name, args, result as CallToolResult, pins);
@@ -812,6 +824,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     : deps.pay && req.params.name === "bugnet_redeem"
                       ? await redeemFlow(req, ctx, params, deps.pay, progress)
                       : await call(params, ctx, progress.relay);
+            if (!deps.pay && freshStart(req, ctx)) markOwnFrom(result);
         } catch (e) {
             if (ctx.mcpReq.signal.aborted) throw e;
             // A JSON-RPC error from the gateway reaches the local client as the same error
@@ -823,7 +836,13 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             release?.();
         }
         if (deps.pay) dropUsed(req, result, deps.pay.orders, ctx.mcpReq.signal);
-        const mine = noteStarted(req, result, deps.started, relayed);
+        const mine = noteStarted(
+            req,
+            result,
+            deps.started,
+            (id) => ownOrders.isOwn(id),
+            freshStart(req, ctx),
+        );
         if (deps.autopay) {
             deps.autopay.observe(req.params.name, { ...req.params.arguments }, result);
             await deps.autopay.tieStart(req.params.name, result);

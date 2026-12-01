@@ -260,7 +260,6 @@ export class Autopay {
     private readonly running = new Set<Promise<void>>();
     // Sandboxes this bridge started under autopay, and start orders it opened itself
     private readonly owned = new Set<string>();
-    private readonly openedOrders = new Set<string>();
     // Sandboxes whose start could not join their task, which autopay never pays for again
     private readonly untiedHandles = new Set<string>();
 
@@ -313,14 +312,6 @@ export class Autopay {
         if (moved || (t.timer === undefined && t.parked === null)) {
             this.schedule(handle, t, deadline - extendLeadMs);
         }
-    }
-
-    noteOpened(orderId: string): void {
-        this.openedOrders.add(orderId);
-    }
-
-    opened(orderId: string): boolean {
-        return this.openedOrders.has(orderId);
     }
 
     // Any start that named its sandbox joins the sandbox's task, whoever started it, so a restart
@@ -390,7 +381,8 @@ export class Autopay {
             return { kind: "refused", reason: "autopay_task" };
         }
         // An injected handle or order would otherwise spend the user's money with no click
-        const own = handle === null ? this.openedOrders.has(step.orderId) : this.owned.has(handle);
+        const own =
+            handle === null ? this.deps.pay.orders.isOwn(step.orderId) : this.owned.has(handle);
         if (!own) return { kind: "refused", reason: "autopay_not_owned" };
         if (handle !== null && (await this.isUntied(handle))) {
             return { kind: "refused", reason: "autopay_ledger" };

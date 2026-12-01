@@ -55,9 +55,14 @@ interface Entry {
     at: number;
 }
 
+// A start order is redeemed well within this, so ownership is kept no longer
+const ownTtlMs = 2 * 3_600_000;
+
 export class PaidOrders {
     private readonly entries = new Map<string, Entry>();
     private readonly flights = new Map<string, Promise<unknown>>();
+    // Start orders the gateway opened for this bridge's own calls, the only ones it may adopt
+    private readonly ownOrders = new Map<string, number>();
     private readonly now: () => number;
 
     constructor(now: () => number) {
@@ -194,6 +199,16 @@ export class PaidOrders {
         this.sweep();
         const e = this.entries.get(orderId);
         if (e) e.tried = true;
+    }
+
+    markOwn(orderId: string): void {
+        this.ownOrders.set(orderId, this.now());
+    }
+
+    isOwn(orderId: string): boolean {
+        const t = this.now();
+        for (const [id, at] of this.ownOrders) if (t >= at + ownTtlMs) this.ownOrders.delete(id);
+        return this.ownOrders.has(orderId);
     }
 }
 

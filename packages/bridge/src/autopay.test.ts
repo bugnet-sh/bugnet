@@ -139,6 +139,8 @@ function paymentStepFor(
     kind: string,
     payTo = "P",
     network = solanaMainnet,
+    // The gateway gives no claim for an order named without one
+    withClaim = true,
 ): CallToolResult {
     const due = {
         x402Version: 2,
@@ -166,7 +168,7 @@ function paymentStepFor(
             message: text,
             orderId,
             payUrl: `${testPayOrigin}/o/${orderId}`,
-            claim,
+            ...(withClaim ? { claim } : {}),
             kind,
         },
     };
@@ -185,6 +187,8 @@ interface StandIn extends RemoteTools {
     stop: { open?: Promise<void>; reached?: () => void; fails?: boolean };
     // The next extend that opens an order waits for open, once
     nextExtend: { open?: Promise<void>; reached?: () => void };
+    // The sandbox an order starts, when it is not the test's own handle
+    handles: Map<string, string>;
 }
 
 function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []): StandIn {
@@ -197,6 +201,7 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
         offer: {},
         stop: {},
         nextExtend: {},
+        handles: new Map(),
         instructions: () => undefined,
         listTools: async () => tools as never,
         callTool: async (params) => {
@@ -244,11 +249,22 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
                 const amount = kind === "extend" ? (r.offer.amount ?? morePrice) : 1_003_000;
                 return paymentStepFor(id, amount, kind, r.offer.payTo, r.offer.network);
             }
-            if (name === "bugnet_start") {
+            if (name === "bugnet_start" || name === "bugnet_redeem") {
                 if (typeof args.orderId === "string") {
-                    // An unpaid order named with its claim gets its payment step, as the gateway does
-                    if (!paid?.paid) return paymentStepFor(args.orderId, 50_000, "start");
-                    return ok({ handle, orderId: args.orderId, deadline: iso(box.deadline) });
+                    // An unpaid named order gets its payment step, with a claim only if one was sent
+                    if (!paid?.paid) {
+                        const named = args.claim !== undefined;
+                        return paymentStepFor(
+                            args.orderId,
+                            50_000,
+                            "start",
+                            "P",
+                            solanaMainnet,
+                            named,
+                        );
+                    }
+                    const own = r.handles.get(args.orderId) ?? handle;
+                    return ok({ handle: own, orderId: args.orderId, deadline: iso(box.deadline) });
                 }
                 const id = `ord_start${++n}`;
                 r.orders.set(id, { paid: false, applied: false, kind: "start" });
@@ -1376,6 +1392,77 @@ describe("the bridge under autopay", () => {
         expect(started.has(handle)).toBe(false);
         await s.clock.advance(30 * minute, s.autopay);
         expect(names(s).filter((n) => n === "bugnet_status")).toEqual([]);
+    });
+
+    it("never adopts a foreign order first named without its claim", async () => {
+        const s = build();
+        const started = new Set<string>();
+        const b = await connectBridge({
+            remote: s.remote,
+            deps: { pay: s.pay, autopay: s.autopay, now: s.clock.now, started },
+        });
+        open.push(b.close);
+        const theirs = "sbx_" + "t".repeat(26);
+        s.remote.orders.set("ord_theirs", { paid: false, applied: false, kind: "start" });
+        s.remote.handles.set("ord_theirs", theirs);
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        // The gateway answers a claimless step for an order named with no claim
+        const bare = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...args, orderId: "ord_theirs" },
+        });
+        expect((bare.structuredContent as { claim?: string }).claim).toBeUndefined();
+        const named = { ...args, orderId: "ord_theirs", claim };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r).split("\n")[0]).toBe(
+            "The wallet on this computer did not pay: autopay pays only for sandboxes this " +
+                "bridge started.",
+        );
+        s.remote.orders.get("ord_theirs")!.paid = true;
+        const done = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        expect((done.structuredContent as { handle: string }).handle).toBe(theirs);
+        expect(started.has(theirs)).toBe(false);
+        const ext = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle: theirs, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(text(ext)).toContain("autopay pays only for sandboxes this bridge started");
+        expect(s.payer.calls).toEqual([]);
+    });
+
+    it("never forwards a held foreign order on a fresh start, nor adopts its sandbox", async () => {
+        const s = build();
+        const started = new Set<string>();
+        const b = await connectBridge({
+            remote: s.remote,
+            deps: { pay: s.pay, autopay: s.autopay, now: s.clock.now, started },
+        });
+        open.push(b.close);
+        const theirs = "sbx_" + "t".repeat(26);
+        s.remote.orders.set("ord_theirs", { paid: false, applied: false, kind: "start" });
+        s.remote.handles.set("ord_theirs", theirs);
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        // Refused and held on its link, then paid by whoever holds its claim
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...args, orderId: "ord_theirs", claim },
+        });
+        s.remote.orders.get("ord_theirs")!.paid = true;
+        const fresh = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        const sent = s.remote.calls.filter((c) => c.name === "bugnet_start").at(-2)!;
+        expect(sent.args.orderId).toBeUndefined();
+        expect((fresh.structuredContent as { handle: string }).handle).toBe(handle);
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_start1"]);
+        expect(started.has(theirs)).toBe(false);
+        // Redeeming it by name adopts nothing either
+        const redeemed = await b.client.callTool({
+            name: "bugnet_redeem",
+            arguments: { orderId: "ord_theirs", claim, quoteId: "q" },
+        });
+        expect((redeemed.structuredContent as { handle: string }).handle).toBe(theirs);
+        expect(started.has(theirs)).toBe(false);
+        expect(started.has(handle)).toBe(true);
     });
 
     it("pays a start order it opened itself when the agent names it again", async () => {
