@@ -201,6 +201,20 @@ export class PaidOrders {
         if (e) e.tried = true;
     }
 
+    // Every hold under a key with this prefix, so all of a sandbox's extensions are seen at once
+    holdsWith(
+        prefix: string,
+    ): (PaymentStep & { state: Entry["state"]; tried: boolean; link: boolean; key: string })[] {
+        this.sweep();
+        const out = [];
+        for (const e of this.entries.values()) {
+            const key = e.keys.find((k) => k.startsWith(prefix));
+            if (key === undefined || e.state === "seen") continue;
+            out.push({ ...e.step, state: e.state, tried: e.tried, link: e.link, key });
+        }
+        return out;
+    }
+
     markOwn(orderId: string): void {
         this.ownOrders.set(orderId, this.now());
     }

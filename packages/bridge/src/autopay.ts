@@ -241,7 +241,8 @@ type Stop =
 type Park =
     | { why: "idle" | "gateway" | "no_offer" | "busy" | "ledger" | "late" }
     | { why: "refused"; detail: string }
-    | { why: "unpaid"; line: string };
+    | { why: "unpaid"; line: string }
+    | { why: "held"; orderId: string };
 
 // States a sandbox never comes back from
 const ended: ReadonlySet<unknown> = new Set(["ended", "failed", "stopping"]);
@@ -699,17 +700,23 @@ export class Autopay {
                 ? `${head}: the extension was refused (${park.detail}).`
                 : park.why === "unpaid"
                   ? `${head}. ${park.line}`
-                  : {
-                        idle: `${head}, since no call used it for ${idleMs / 60_000} minutes.`,
-                        no_offer: `${head}: no extension was on offer.`,
-                        busy: `${head}: an extension the agent asked for was still under way.`,
-                        gateway: `${head}: Bugnet's gateway did not answer.`,
-                        ledger:
-                            `${head}: autopay could not read or write its task ledger in ` +
-                            "~/.config/bugnet/tasks.",
-                        late: `${head}: it is too close to the deadline.`,
-                    }[park.why];
-        this.note(handle, `${cause}${this.endsAt(t)} Call bugnet_extend to add time.`);
+                  : park.why === "held"
+                    ? `${head}: the payment for order ${park.orderId} may still land, so it opens ` +
+                      "no second order. The next bugnet_extend for this sandbox uses that order " +
+                      "if it did."
+                    : {
+                          idle: `${head}, since no call used it for ${idleMs / 60_000} minutes.`,
+                          no_offer: `${head}: no extension was on offer.`,
+                          busy: `${head}: an extension the agent asked for was still under way.`,
+                          gateway: `${head}: Bugnet's gateway did not answer.`,
+                          ledger:
+                              `${head}: autopay could not read or write its task ledger in ` +
+                              "~/.config/bugnet/tasks.",
+                          late: `${head}: it is too close to the deadline.`,
+                      }[park.why];
+        // The held order's line already says what the next bugnet_extend does
+        const next = park.why === "held" ? "" : " Call bugnet_extend to add time.";
+        this.note(handle, `${cause}${this.endsAt(t)}${next}`);
     }
 
     // A one-off failure that charged nothing is tried again while there is time, then parks
@@ -782,17 +789,46 @@ export class Autopay {
     }
 
     // An extension of this sandbox paid or being paid, which may not have moved the deadline yet
-    private extending(t: Tracked, handle: string, packageId: string): boolean {
-        if (t.agentExtends > 0) return true;
-        const held = this.deps.pay.orders.heldFor(
-            orderKey("bugnet_extend", { handle, packageId })!,
-        );
-        return held?.state === "paying" || held?.state === "paid";
+    // Paying, paid, or maybe paid, any of these means no second order may open for the sandbox
+    private async underWay(handle: string, t: Tracked, list: unknown): Promise<boolean> {
+        if (t.agentExtends > 0) {
+            this.retry(handle, t, { why: "busy" });
+            return true;
+        }
+        const { orders, status } = this.deps.pay;
+        const holds = orders.holdsWith(`extend\0${handle}\0`);
+        if (holds.some((h) => h.state === "paying" || h.state === "paid")) {
+            this.retry(handle, t, { why: "busy" });
+            return true;
+        }
+        for (const h of holds) {
+            if (h.state !== "unknown" || (!h.tried && !h.link)) continue;
+            const signal = AbortSignal.timeout(statusTimeoutMs);
+            const read = await readUnsure(orders, status, h.orderId, signal);
+            if (read === "expired" || read === "unknown_order" || read === "refunded") continue;
+            const ext = (Array.isArray(list) ? list : [])
+                .filter(isExtension)
+                .find((e) => e.packageId === h.key.split("\0")[2]);
+            if (read === "paid" && ext) {
+                orders.markPaid(h.orderId, "paid");
+                const args = { handle, packageId: ext.packageId, confirmPriceUsd: ext.priceUsd };
+                await this.redeem(handle, t, args, h, {
+                    micros: h.amountMicros,
+                    minutes: ext.minutes,
+                });
+                return true;
+            }
+            this.park(handle, t, { why: "held", orderId: h.orderId });
+            return true;
+        }
+        return false;
     }
 
     // One look before the deadline, extending a sandbox that runs, was used and fits
     private async checkOnce(handle: string, t: Tracked): Promise<void> {
         const now = this.deps.now;
+        // A status read now could answer from before the agent's extension lands
+        if (t.agentExtends > 0) return this.retry(handle, t, { why: "busy" });
         const status = await this.call(
             "bugnet_status",
             { handle },
@@ -805,10 +841,12 @@ export class Autopay {
         if (ended.has(s.state)) {
             return this.stop(handle, t, { code: "not_running", state: String(s.state) });
         }
-        const deadline = typeof s.deadline === "string" ? Date.parse(s.deadline) : NaN;
-        if (s.state !== "ready" || !Number.isFinite(deadline)) {
+        const read = typeof s.deadline === "string" ? Date.parse(s.deadline) : NaN;
+        if (s.state !== "ready" || !Number.isFinite(read)) {
             return this.retry(handle, t, { why: "gateway" });
         }
+        // A deadline a result already showed is never moved back by an older status answer
+        const deadline = Math.max(read, t.deadline ?? read);
         t.deadline = deadline;
         this.deadlines.set(handle, deadline);
         if (deadline - now() > extendLeadMs + movedMs) {
@@ -833,7 +871,7 @@ export class Autopay {
             return this.retry(handle, t, { why: "ledger" });
         }
         if (pre) return this.stop(handle, t, { code: "cap", hit: pre });
-        if (this.extending(t, handle, ext.packageId)) return this.retry(handle, t, { why: "busy" });
+        if (await this.underWay(handle, t, s.extensions)) return;
         if (this.left(t) < minLeftMs) return this.park(handle, t, { why: "late" });
         const args = { handle, packageId: ext.packageId, confirmPriceUsd: ext.priceUsd };
         const first = await this.call("bugnet_extend", args, this.callMs(t, extendTimeoutMs)).catch(
@@ -899,6 +937,18 @@ export class Autopay {
             if (!(await this.landed(handle, t, step, outcome, o.task, paidAsk))) return;
             orders.markPaid(step.orderId, "paid");
         }
+        await this.redeem(handle, t, args, step, paidAsk);
+    }
+
+    // Applies a paid extension order, and says plainly what became of it when that fails
+    private async redeem(
+        handle: string,
+        t: Tracked,
+        args: { handle: string; packageId: string; confirmPriceUsd: string },
+        step: PaymentStep,
+        paidAsk: TaskTotals,
+    ): Promise<void> {
+        const { orders } = this.deps.pay;
         const redeemArgs = { ...args, orderId: step.orderId, claim: step.claim };
         const again = await this.call(
             "bugnet_extend",

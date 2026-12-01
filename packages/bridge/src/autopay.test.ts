@@ -1003,6 +1003,96 @@ describe("auto-extend", () => {
         ]);
     });
 
+    it("never sets a deadline earlier than one a result already showed", async () => {
+        const s = await started();
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const r = await inner(params, opts);
+            if (params.name === "bugnet_status") {
+                // The agent's extension lands while the check's status answer, an old one, is on its way
+                s.autopay.observe(
+                    "bugnet_extend",
+                    { handle },
+                    ok({ deadline: iso(testNow + 20 * minute) }),
+                );
+            }
+            return r;
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.payer.calls).toEqual([]);
+        expect(s.clock.pending()).toEqual([20 * minute - extendLeadMs - checkAt]);
+    });
+
+    it("opens no order while a paid extension of another package for this sandbox waits", async () => {
+        const s = await started();
+        s.pay.orders.see(`extend\0${handle}\0other-10m-more`, {
+            tool: "bugnet_extend",
+            orderId: "ord_agent",
+            claim,
+            payUrl: `${testPayOrigin}/o/ord_agent`,
+            amountMicros: morePrice,
+        });
+        s.pay.orders.markPaid("ord_agent", "paid");
+        await s.clock.advance(checkAt, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.clock.pending()).toEqual([30_000]);
+    });
+
+    it("opens no second order while the agent's unsure payment may have landed", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unknown", by: "key" };
+        s.page.answer = () => "throw";
+        const agent = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(text(agent)).toContain("Order ord_extend1 is not paid yet");
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.remote.calls.filter((c) => c.name === "bugnet_extend")).toHaveLength(1);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay did not extend this sandbox: the payment for order ord_extend1 may still " +
+                "land, so it opens no second order. The next bugnet_extend for this sandbox uses " +
+                `that order if it did. It ends at ${iso(testNow + 10 * minute)}.`,
+        ]);
+        // It did land, and the agent's next call redeems that same order
+        s.page.answer = undefined;
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(r.isError).toBeFalsy();
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+    });
+
+    it("redeems the agent's unsure payment itself once its page says paid", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unknown", by: "key" };
+        s.page.answer = () => "throw";
+        await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        s.page.answer = undefined;
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+        expect(s.remote.calls.filter((c) => c.name === "bugnet_extend").at(-1)!.args).toEqual({
+            handle,
+            packageId: "small-10m-more",
+            confirmPriceUsd: "$0.003355",
+            orderId: "ord_extend1",
+            claim,
+        });
+        expect(s.autopay.takeNotes(handle)[0]).toMatch(/^Autopay extended this sandbox by 10 min/);
+    });
+
     it("stops when the sandbox is no longer running", async () => {
         const s = await started();
         s.box.state = "ended";
@@ -1361,7 +1451,8 @@ describe("the bridge under autopay", () => {
         await reached;
         await s.clock.advance(checkAt, s.autopay);
         // Status, then no order, since the agent is paying for one
-        expect(names(s).filter((n) => n === "bugnet_extend")).toHaveLength(1);
+        // The agent's order and its paid-time read, and nothing from the check
+        expect(names(s)).toEqual(["bugnet_extend", "bugnet_status"]);
         expect(s.clock.pending()).toEqual([30_000]);
         gate.open();
         await agent;
@@ -1385,7 +1476,8 @@ describe("the bridge under autopay", () => {
         });
         await reached;
         await s.clock.advance(checkAt, s.autopay);
-        expect(names(s)).toEqual(["bugnet_extend", "bugnet_status"]);
+        // The check reads nothing while the agent's extension is under way
+        expect(names(s)).toEqual(["bugnet_extend"]);
         gate.open();
         await agent;
         expect(s.payer.calls).toHaveLength(1);
