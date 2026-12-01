@@ -806,6 +806,11 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const params = forwardParams(req, ctx, clientCapabilities(ctx));
         const progress = progressFor(ctx);
         let result: RemoteResult;
+        // One extension of a sandbox at a time, the agent's after autopay's running check
+        const release =
+            deps.autopay && req.params.name === "bugnet_extend"
+                ? await deps.autopay.agentExtend(req.params.arguments?.handle)
+                : undefined;
         try {
             result =
                 deps.pay && isPaidTool(req.params.name)
@@ -820,6 +825,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 throw new ProtocolError(e.code, e.message, e.data);
             deps.log.warn("gateway call failed", { tool: req.params.name, err: errText(e) });
             return toolError("Bugnet's gateway did not answer, a retry may work.");
+        } finally {
+            release?.();
         }
         if (deps.pay) dropUsed(req, result, deps.pay.orders, ctx.mcpReq.signal);
         const mine = noteStarted(req, result, deps.started, relayed);

@@ -25,7 +25,8 @@ import type { RemoteResult, RemoteTools } from "./remote.ts";
 import type { SpendLedger } from "./spend.ts";
 import { handleTask, isHandle, orderTask, type TaskLedger, type TaskTotals } from "./tasks.ts";
 
-export const extendLeadMs = 3 * 60_000;
+// Ahead of the gateway's own reminder under 3 minutes, so the agent is not nudged to pay too
+export const extendLeadMs = 4 * 60_000;
 export const idleMs = 20 * 60_000;
 export const retryMs = 30_000;
 // A deadline this far past the one checked means someone else already extended it
@@ -212,13 +213,17 @@ type Stop =
     | { code: "refused"; detail: string }
     | { code: "unconfirmed"; step: PaymentStep; detail: string };
 
-type Park = "idle" | "gateway" | "no_offer";
+type Park = "idle" | "gateway" | "no_offer" | "busy";
 
 interface Tracked {
     deadline: number | null;
     lastUsed: number;
     timer: unknown;
     busy: boolean;
+    // The check under way, which an agent's extension waits for
+    checking: Promise<void> | null;
+    // The agent's own extensions under way, which a check never pays beside
+    agentExtends: number;
     // Stopped for good, so no later deadline brings auto-extend back
     stopped: boolean;
     // Why the check at this deadline did not extend, until a later deadline or a use
@@ -331,6 +336,8 @@ export class Autopay {
             lastUsed: this.deps.now(),
             timer: undefined,
             busy: false,
+            checking: null,
+            agentExtends: 0,
             stopped: false,
             parked: null,
         };
@@ -642,7 +649,9 @@ export class Autopay {
                 ? `${head}, since no call used it for ${idleMs / 60_000} minutes.`
                 : why === "no_offer"
                   ? `${head}: no extension was on offer.`
-                  : `${head}: Bugnet's gateway did not answer.`;
+                  : why === "busy"
+                    ? `${head}: an extension the agent asked for was still under way.`
+                    : `${head}: Bugnet's gateway did not answer.`;
         this.note(handle, `${cause}${this.endsAt(t)} Call bugnet_extend to add time.`);
     }
 
@@ -668,24 +677,52 @@ export class Autopay {
         return r as CallToolResult;
     }
 
-    private async check(handle: string): Promise<void> {
+    private check(handle: string): Promise<void> {
         const t = this.tracked.get(handle);
-        if (!t || t.stopped || t.busy) return;
+        if (!t || t.stopped || t.busy) return Promise.resolve();
         t.busy = true;
-        try {
-            await this.checkOnce(handle, t);
-        } catch (e) {
-            this.deps.log.warn("autopay check failed", {
-                handle: handleTag(handle),
-                err: e instanceof Error ? e.message.slice(0, 200) : "unknown",
-            });
-            if (!t.stopped && t.timer === undefined) this.park(handle, t, "gateway");
-        } finally {
-            t.busy = false;
-        }
+        const run = (async () => {
+            try {
+                await this.checkOnce(handle, t);
+            } catch (e) {
+                this.deps.log.warn("autopay check failed", {
+                    handle: handleTag(handle),
+                    err: e instanceof Error ? e.message.slice(0, 200) : "unknown",
+                });
+                if (!t.stopped && t.timer === undefined) this.park(handle, t, "gateway");
+            } finally {
+                t.busy = false;
+                t.checking = null;
+            }
+        })();
+        t.checking = run;
+        return run;
     }
 
-    // One look 3 minutes before the deadline, extending a sandbox that runs, was used and fits
+    // An agent's extension of a watched sandbox waits for a running check, then holds checks off
+    async agentExtend(handle: unknown): Promise<() => void> {
+        const t = isHandle(handle) ? this.tracked.get(handle) : undefined;
+        if (!t) return () => {};
+        while (t.checking) await t.checking;
+        t.agentExtends += 1;
+        let done = false;
+        return () => {
+            if (done) return;
+            done = true;
+            t.agentExtends -= 1;
+        };
+    }
+
+    // An extension of this sandbox paid or being paid, which may not have moved the deadline yet
+    private extending(t: Tracked, handle: string, packageId: string): boolean {
+        if (t.agentExtends > 0) return true;
+        const held = this.deps.pay.orders.heldFor(
+            orderKey("bugnet_extend", { handle, packageId })!,
+        );
+        return held?.state === "paying" || held?.state === "paid";
+    }
+
+    // One look before the deadline, extending a sandbox that runs, was used and fits
     private async checkOnce(handle: string, t: Tracked): Promise<void> {
         const now = this.deps.now;
         const status = await this.call("bugnet_status", { handle }, statusTimeoutMs).catch(
@@ -728,6 +765,7 @@ export class Autopay {
             return this.stop(handle, t, { code: "payment", why });
         }
         if (pre) return this.stop(handle, t, { code: "cap", hit: pre });
+        if (this.extending(t, handle, ext.packageId)) return this.retry(handle, t, "busy");
         const args = { handle, packageId: ext.packageId, confirmPriceUsd: ext.priceUsd };
         const first = await this.call("bugnet_extend", args, extendTimeoutMs).catch(() => null);
         if (!first) return this.retry(handle, t, "gateway");
