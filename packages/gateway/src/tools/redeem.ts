@@ -302,7 +302,7 @@ function applyOutcome(done: CallToolResult): "applied" | "refused_refunded" | "r
     return refusal !== undefined ? "refused_refunded" : "stop";
 }
 
-// Looks at the order until the prompt would have closed and applies it once paid, logging no claim
+// Looks until the prompt closes or Payments decides a confirming payment, applies it if paid
 function watchAborted(
     deps: Deps,
     server: McpServer,
