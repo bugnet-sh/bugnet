@@ -42,16 +42,16 @@ export function recordToolCall(
     args: unknown,
     startedMs: number,
     result: CallToolResult | undefined,
-): void {
+): Promise<void> {
     const handle = handleOf(name, args, result);
-    if (handle === null) return;
+    if (handle === null) return Promise.resolve();
     const event = {
         at: timestampFromMs(startedMs),
         tool: name,
         outcome: outcomeOf(result),
         durationMs: Math.max(0, Math.round(deps.now() - startedMs)),
     };
-    deps.router
+    return deps.router
         .appendSessionEvents({ handle, events: [event] }, { timeoutMs: sendMs })
         .then((res) => {
             if (res.rejected.length > 0) {
