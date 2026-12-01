@@ -30,6 +30,7 @@ serveStdio(() => {
     };
     server.setRequestHandler("tools/list", async () => {
         await pause("BUGNET_FAKE_PAY_LIST_DELAY_MS");
+        if (record) appendFileSync(`${record}.lists`, "list\n");
         return {
             tools: [
                 {

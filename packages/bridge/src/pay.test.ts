@@ -431,30 +431,29 @@ describe("PayCli", () => {
     });
 
     it("ends the retry at the first attempt's end, not a fresh wait after it", async () => {
-        // The clock jumps 55 s once pay first starts and 60 s more once the retry's pay starts
+        // The clock moves only when pay lists its tools, 55 s the first time and 64.95 s the next
         const record = join(dir, "retry-clock");
-        const started = () => {
+        const lists = () => {
             try {
-                return readFileSync(`${record}.starts`, "utf8").split("\n").filter(Boolean).length;
+                return readFileSync(`${record}.lists`, "utf8").split("\n").filter(Boolean).length;
             } catch {
                 return 0;
             }
         };
         const now = () => {
-            const n = started();
-            return Date.now() + (n >= 1 ? 55_000 : 0) + (n >= 2 ? 60_000 : 0);
+            const n = lists();
+            return 1_000_000 + (n >= 1 ? 55_000 : 0) + (n >= 2 ? 64_950 : 0);
         };
         const env = {
             BUGNET_FAKE_PAY_RECORD: record,
             BUGNET_FAKE_PAY_NETWORK_BUG: "1",
-            BUGNET_FAKE_PAY_RETRY_DELAY_MS: "12000",
+            BUGNET_FAKE_PAY_RETRY_DELAY_MS: "300",
         };
-        const begun = Date.now();
+        // The retry runs with 65 s left of the 120 s wait, and its call gets the last 50 ms
         const r = await run(env, { now }, 120_000);
-        expect(started()).toBe(2);
+        expect(lists()).toBe(2);
         expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
-        expect(Date.now() - begun).toBeLessThan(10_000);
-    }, 30_000);
+    });
 
     it.each([
         ["connecting", "BUGNET_FAKE_PAY_BOOT_DELAY_MS"],
