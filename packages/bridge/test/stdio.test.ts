@@ -44,7 +44,11 @@ beforeAll(async () => {
         getPlacement: () => ({ placement: placement(PlacementState.READY) }),
     });
     route = await fakeSecretsRoute();
-    await writeFile(join(dir, "mcp.toml"), `secrets_url = "${route.url}"\n`);
+    // A test run never opens a browser on the machine running it
+    await writeFile(
+        join(dir, "mcp.toml"),
+        `secrets_url = "${route.url}"\npay_open_browser = false\n`,
+    );
 }, 60_000);
 
 afterAll(async () => {

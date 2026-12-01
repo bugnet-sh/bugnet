@@ -98,6 +98,8 @@ export interface BridgeDeps {
     relistMs?: number;
     // Pay links open in the client's URL dialog, which goes on only once the user answers it
     payLinkDialog?: boolean;
+    // Opens a pay link in the default browser, absent when pay_open_browser is off
+    openPayPage?: (url: string) => void;
 }
 
 function toolError(text: string): CallToolResult {
@@ -265,6 +267,19 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
     // Without the dialog the agent shows the link and bugnet_redeem waits for the payment itself
     const linkDialog = (ctx: ServerContext): boolean =>
         deps.payLinkDialog === true && canElicitUrl(clientCapabilities(ctx));
+    // Once per order, and only a link on the pay origin at the order's own path
+    const openPage = (pay: BridgePay, step: PaymentStep): void => {
+        if (!deps.openPayPage) return;
+        const url = new URL(step.payUrl);
+        const own =
+            url.origin === pay.origin &&
+            url.pathname === `/o/${step.orderId}` &&
+            url.search === "" &&
+            url.hash === "" &&
+            url.username === "" &&
+            url.password === "";
+        if (own && pay.orders.firstOpen(step.orderId)) deps.openPayPage(url.href);
+    };
     // On a 2025 connection a client that takes URL prompts closes one when told the order is paid
     const urlPrompts = (ctx: ServerContext): boolean => {
         const version = server.getNegotiatedProtocolVersion();
@@ -441,7 +456,10 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             }
             if (outcome === undefined) {
                 // The order stays held on its link, which the agent now shows the user
-                if (answer === "failed") return paymentStepResult(paid, quoteId, lead);
+                if (answer === "failed") {
+                    openPage(pay, paid);
+                    return paymentStepResult(paid, quoteId, lead);
+                }
                 return paymentStepResult(paid, quoteId, [...lead, promptClosedText]);
             }
             await ctx.mcpReq
@@ -517,6 +535,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             const line = why === undefined ? undefined : notPaidLine(why);
             if (urlPrompts(ctx)) return promptAndRedeem(step, quoteIdOf(args), line);
             if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
+            openPage(pay, step);
             return paymentStepResult(step, quoteIdOf(args), line === undefined ? [] : [line]);
         };
         // The same order's link again, since the user can still pay it in their browser
@@ -598,7 +617,6 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const settling: PaymentStep | undefined = held ?? mine;
         if (!step) return settling ? settle(orders, result, settling, ctx.mcpReq.signal) : result;
         const paid: PaymentStep = step;
-        orders.see(key, paid);
         if (name === "bugnet_start") relayed.add(paid.orderId);
         const confirmed = priceMicros(args.confirmPriceUsd);
         const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };
@@ -611,9 +629,11 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             pins,
             allowance,
         );
+        if (why !== null) deps.log.warn("pay link refused", { orderId: paid.orderId, why });
+        // Never kept, so a link that may not be the order's own page never replaces a held one
+        if (why !== null && linkChecks.has(why)) return result;
+        orders.see(key, paid);
         if (why !== null) {
-            deps.log.warn("pay link refused", { orderId: paid.orderId, why });
-            if (linkChecks.has(why)) return result;
             return linkPath(paid, {
                 kind: "check",
                 check: why,

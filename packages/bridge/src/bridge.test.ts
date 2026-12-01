@@ -2046,6 +2046,129 @@ describe.each(promptClients)("paying through the pay prompt of %s", (_n, client)
     });
 });
 
+/* Opening the pay page in the browser */
+
+describe.each(["legacy", "modern"] as const)("opening the pay page, %s client", (era) => {
+    it("opens it once per order after pay did not pay, and never while pay runs", async () => {
+        const remote = fakeRemote(handled);
+        let release = () => {};
+        const gate = new Promise<void>((r) => {
+            release = r;
+        });
+        const payer = payingPayer(testPayments(), {
+            gate,
+            outcome: { kind: "unknown" },
+            pays: false,
+        });
+        const opened: string[] = [];
+        const pay = devPay(testPayments(), payer, { status: async () => "unpaid" });
+        const b = await bridge({
+            remote,
+            era,
+            deps: { pay, openPayPage: (url) => opened.push(url) },
+        });
+        const first = b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        await payer.started;
+        await new Promise((r) => setTimeout(r, 20));
+        expect(opened).toEqual([]);
+        release();
+        await first;
+        expect(opened).toEqual([standInStep.payUrl]);
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(opened).toEqual([standInStep.payUrl]);
+    });
+
+    it("opens it when pay is off", async () => {
+        const opened: string[] = [];
+        const b = await bridge({
+            remote: fakeRemote(handled),
+            era,
+            deps: {
+                pay: devPay(testPayments(), null, { status: async () => "unpaid" }),
+                openPayPage: (url) => opened.push(url),
+            },
+        });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(opened).toEqual([standInStep.payUrl]);
+    });
+
+    it("never opens a link that fails the origin, path or memo check", async () => {
+        const evil = `https://pay.evil.example/o/${standInOrder}`;
+        let n = 0;
+        const remote = fakeRemote(() => stepResult(n++ === 0 ? {} : { payUrl: evil }));
+        const opened: string[] = [];
+        const pay = devPay(testPayments(), null, { status: async () => "unpaid" });
+        const b = await bridge({
+            remote,
+            era,
+            deps: { pay, openPayPage: (url) => opened.push(url) },
+        });
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...standInArgs, minutes: 20 },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r.structuredContent).toEqual(stepResult({ payUrl: evil }).structuredContent);
+        // The refused step never replaces the held order's own link
+        expect(pay.orders.step(standInOrder)?.payUrl).toBe(standInStep.payUrl);
+        expect(opened).toEqual([standInStep.payUrl]);
+    });
+
+    it("never opens it when pay_open_browser is off", async () => {
+        const b = await bridge({
+            remote: fakeRemote(handled),
+            era,
+            deps: { pay: devPay(testPayments(), null, { status: async () => "unpaid" }) },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+    });
+});
+
+describe.each(promptClients)("opening the pay page for %s", (_n, client) => {
+    it("leaves the link to the client's prompt, which opens it", async () => {
+        const opened: string[] = [];
+        const b = await bridge({
+            remote: fakeRemote(handled),
+            ...client,
+            elicitUrl: () => ({ action: "accept" }),
+            deps: {
+                pay: devPay(testPayments(), null, { status: async () => "paid" }),
+                openPayPage: (url) => opened.push(url),
+            },
+        });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(b.urls).toEqual([standInStep.payUrl]);
+        expect(opened).toEqual([]);
+    });
+
+    it("opens it when the client cannot show the prompt, but not when the user closed it", async () => {
+        for (const [answer, want] of [
+            ["throw", [standInStep.payUrl]],
+            ["decline", []],
+        ] as const) {
+            const opened: string[] = [];
+            const b = await bridge({
+                remote: fakeRemote(handled),
+                ...client,
+                elicitUrl: () => {
+                    if (answer === "throw") throw new Error("no dialogs here");
+                    return { action: answer };
+                },
+                deps: {
+                    pay: devPay(testPayments(), null, {
+                        status: async () => "unpaid",
+                        sleep: () => new Promise((r) => setTimeout(r, 5)),
+                    }),
+                    openPayPage: (url) => opened.push(url),
+                },
+            });
+            await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            expect(opened, answer).toEqual(want);
+        }
+    });
+});
+
 describe.each(["legacy", "modern"] as const)("redeeming a link order, %s client", (era) => {
     // A 2025 client takes the prompt that closes itself whatever pay_link_dialog says
     it.skipIf(era === "legacy")(

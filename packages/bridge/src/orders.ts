@@ -40,6 +40,8 @@ interface Entry {
     tried: boolean;
     // The order's pay link was opened for the user, so it stays payable there
     link: boolean;
+    // The bridge opened the pay page in the browser
+    opened: boolean;
     at: number;
 }
 
@@ -68,6 +70,7 @@ export class PaidOrders {
             state: e?.state ?? "seen",
             tried: e?.tried ?? false,
             link: e?.link ?? false,
+            opened: e?.opened ?? false,
             at: this.now(),
         });
     }
@@ -147,6 +150,14 @@ export class PaidOrders {
         if (e.state === "paying") return;
         e.state = "unknown";
         e.at = this.now();
+    }
+
+    // True only the first time, so the pay page opens once per order
+    firstOpen(orderId: string): boolean {
+        const e = this.entries.get(orderId);
+        if (!e || e.opened) return false;
+        e.opened = true;
+        return true;
     }
 
     flight(orderId: string): Promise<unknown> | undefined {

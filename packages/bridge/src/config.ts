@@ -62,6 +62,8 @@ const settingsSchema = z
         pay_origin: payOrigin,
         // The client's URL dialog waits for a click, so by default the agent shows the link
         pay_link_dialog: z.boolean().default(false),
+        // After this computer's wallet did not pay, auto opens the pay page on a Mac desktop
+        pay_open_browser: z.union([z.literal("auto"), z.boolean()]).default("auto"),
     })
     .strict();
 

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pinnedKeys } from "@bugnet/seal";
 import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { buildBridgeServer, version } from "./bridge.ts";
+import { browserOn, browserOpener } from "./browser.ts";
 import { type Command, ConfigError, loadCommand, paymentOrigin, usage } from "./config.ts";
 import { legacyForClaudeCode } from "./era.ts";
 import { bugnetDir, keySigner, runKeyCommand } from "./keyfile.ts";
@@ -85,6 +86,9 @@ async function main(): Promise<number> {
     const payer = choosePayer(command, origin, log);
     // Outlives one server, so a paid order is still held when the client reconnects
     const orders = new PaidOrders(Date.now);
+    const openPayPage = browserOn(s.pay_open_browser, process.platform, process.env)
+        ? browserOpener(process.platform, log)
+        : undefined;
     // The instructions come from the gateway, so the bridge connects before it answers anything
     await remote.connect().catch((e: unknown) => {
         log.warn("gateway not reachable yet", { gateway: s.gateway_url, err: String(e) });
@@ -106,6 +110,7 @@ async function main(): Promise<number> {
                 now: Date.now,
                 started,
                 payLinkDialog: s.pay_link_dialog,
+                ...(openPayPage ? { openPayPage } : {}),
                 pay: {
                     origin,
                     payer,

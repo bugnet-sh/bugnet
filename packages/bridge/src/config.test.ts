@@ -34,7 +34,15 @@ describe("bridge settings", () => {
             pay_command: "pay",
             pay_origin: "https://pay.bugnet.sh",
             pay_link_dialog: false,
+            pay_open_browser: "auto",
         });
+    });
+
+    it("opens the pay page in auto, always or never", () => {
+        expect(parseSettings("pay_open_browser = true").pay_open_browser).toBe(true);
+        expect(parseSettings("pay_open_browser = false").pay_open_browser).toBe(false);
+        expect(parseSettings('pay_open_browser = "auto"').pay_open_browser).toBe("auto");
+        expect(() => parseSettings('pay_open_browser = "yes"')).toThrow(/pay_open_browser/);
     });
 
     it("matches config/example.toml", async () => {
