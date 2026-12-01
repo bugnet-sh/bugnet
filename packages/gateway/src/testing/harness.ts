@@ -362,6 +362,8 @@ export interface TestX402Answers {
 
 export interface TestPaymentsOptions {
     requirePayment?: boolean;
+    // The dev ledger's clock, still at testNow unless given
+    now?: () => number;
     terms?: Partial<X402Terms>;
     // Each left out answers from dev
     x402?: TestX402Answers;
@@ -388,7 +390,7 @@ export function testPayments(
     answer?: (req: OrderRequest) => OrderResult | Promise<OrderResult>,
     opts: TestPaymentsOptions = {},
 ): TestPayments {
-    const dev = new DevPayments(testOrderSeed, 10 * 60_000, () => testNow, {
+    const dev = new DevPayments(testOrderSeed, 10 * 60_000, opts.now ?? (() => testNow), {
         requirePayment: opts.requirePayment,
         payBaseUrl: "http://127.0.0.1:8787",
         ...(opts.terms ? { terms: opts.terms } : {}),

@@ -27,6 +27,8 @@ import type {
 } from "./port.ts";
 
 export const devUnpaidTtlMs = 15 * 60_000;
+// Payments' unpaid_allowance_order_ttl, for allowance orders and starts that carry an allowance
+export const devAllowanceTtlMs = 5 * 60_000;
 
 const devAddress = (seed: string) => base58Encode(createHash("sha256").update(seed).digest());
 
@@ -620,8 +622,12 @@ export class DevPayments implements Payments {
         };
     }
 
+    private expiresAt(o: StoredOrder): number {
+        return o.createdAt + (carriesAllowance(o) ? devAllowanceTtlMs : devUnpaidTtlMs);
+    }
+
     private expired(o: StoredOrder): boolean {
-        return o.state === "unpaid" && this.now() >= o.createdAt + devUnpaidTtlMs;
+        return o.state === "unpaid" && this.now() >= this.expiresAt(o);
     }
 
     private awaiting(o: StoredOrder, withClaim: boolean): AwaitingPayment {
@@ -630,6 +636,8 @@ export class DevPayments implements Payments {
             status: "payment_required",
             orderId: o.orderId,
             ...(withClaim && o.claim ? { claim: o.claim } : {}),
+            kind: o.kind,
+            allowanceMicros: o.allowanceMicros ?? 0,
             payUrl,
             paymentRequired: {
                 x402Version: 2,
@@ -766,7 +774,7 @@ export class DevPayments implements Payments {
             body: {
                 orderId,
                 state,
-                expiresAt: new Date(stored.createdAt + devUnpaidTtlMs).toISOString(),
+                expiresAt: new Date(this.expiresAt(stored)).toISOString(),
             },
         };
     }
