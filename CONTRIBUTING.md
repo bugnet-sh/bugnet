@@ -220,9 +220,10 @@ local run above.
 
 ## The bridge
 
-`npx @bugnet/mcp` is a local stdio MCP server that passes every gateway tool through unchanged,
-except that it pays or shows the pay link for a payment step of `bugnet_start`, `bugnet_extend` or
-`bugnet_x402_budget`, and adds `bugnet_secret_from_env`. That tool reads a secret from an
+`npx @bugnet/mcp` is a local stdio MCP server that passes every gateway tool through, unchanged
+apart from what follows: it pays or shows the pay link for a payment step of `bugnet_start`,
+`bugnet_extend` or `bugnet_x402_budget`, under autopay drops their approval flag and adds autopay's
+notes to results, and adds `bugnet_secret_from_env`. That tool reads a secret from an
 environment variable, a `.env` file or a macOS keychain item, asks the user to confirm the name,
 source and hosts, and seals it to the egress proxy, so the value never enters the chat. A client
 that cannot ask gets only the preset hosts of a known secret, for a sandbox this bridge started.
@@ -245,8 +246,9 @@ bridge pays it with the `pay` CLI (`src/pay.ts`). It checks that the pay link is
 every `PAY_*` variable and `NO_DNA` removed and no client capabilities, so pay asks for Touch ID and
 fails closed without it. It pays an order at most once, keeps a paid order it could not use for 30
 minutes (`src/orders.ts`) and uses it before opening a new order for the same terms: the package
-and, for a start, its window (`minutes` rounded up to whole packages as the gateway does, or the
-window the payment step names). `pay_command = ""` turns pay off.
+and, for a start, its window. Windows are fixed 10-minute blocks: no `minutes`, or any number up
+to 10, is the package's own window, other values round up to a multiple of 10, and the hold is
+also stored under the window the payment step names. `pay_command = ""` turns pay off.
 `BUGNET_LIVE_PAY=1 pnpm test packages/bridge/src/pay.live.test.ts` runs the real `pay`.
 
 Every payment step the wallet on this computer does not pay goes to `linkPath` in `src/bridge.ts`:
@@ -280,11 +282,22 @@ With `pay_signer = "key"` the bridge signs payments itself from a local wallet f
 variable `wallet_env` names, read from the working directory's `.env` or the environment at each
 payment (`src/keypay.ts`, `src/keyfile.ts`). It builds Payments' exact transaction, checks the
 pinned `pay_to`, `fee_payer` and `allowance_pay_to` wallets and the memo, and holds every payment
-under `max_payment_usd` and `daily_usd`, which cannot go above $20 and $100. Each payment takes
+under `max_payment_usd` and `daily_usd`, which cannot go above $20 and $100, and under autopay
+also under `task_usd` and `task_hours`, at most $100 and 24 hours per sandbox. Each payment takes
 one file in a per-day spend ledger under `~/.config/bugnet/spend/` (`src/spend.ts`). These
 settings are read only from `~/.config/bugnet/mcp.toml`, never from `--config`.
 [`packages/bridge/README.md`](packages/bridge/README.md) "Paying from a local wallet file" has
 the user side.
+
+`autopay = true` (`src/autopay.ts`) lets the key pay with no approval click. The bridge drops
+`anthropic/requiresUserInteraction` from the three paid tools in the list it serves, and pays only
+for start orders it opened itself and for sandboxes it started, as `PaidOrders.isOwn` records them
+in `src/orders.ts`. Each sandbox's spend and paid minutes, payments made by hand included, sit in
+a task ledger under `~/.config/bugnet/tasks/` (`src/tasks.ts`), named by a hash of the handle.
+Four minutes before a watched sandbox's deadline the bridge calls `bugnet_status` and, when the
+sandbox runs, was used and fits the caps, pays and redeems its `-more` extension with
+`bugnet_extend`. [`packages/bridge/README.md`](packages/bridge/README.md) "Autopay" has the user
+side.
 
 `pnpm --filter @bugnet/mcp mcpb` writes the Claude Desktop extension to
 `packages/bridge/dist/bugnet.mcpb`.

@@ -151,7 +151,7 @@ bridge pays it:
    sandbox, the time or the x402 allowance.
 
 It pays an order at most once. If your client stops waiting, the bridge keeps the paid order for
-30 minutes and uses it on the next call for the same size, or the next x402 allowance call for the
+30 minutes and uses it on the next call for the same terms (the package, and a start's window), or the next x402 allowance call for the
 same sandbox, instead of paying again.
 
 ### When pay does not pay
@@ -250,7 +250,7 @@ only `key_wallet_env_missing`, `key_wallet_env_invalid`, `key_wallet_env_file`, 
 `key_inside_cwd` or `key_no_home`. Every cap, pin and check below applies the same.
 
 Setting `pay_signer = "key"` is your approval for the agent to spend from this wallet, within the
-caps and with no wallet prompt (your client still asks before each paid call): it pays sandbox time, and by default x402 allowances too
+caps and with no wallet prompt (your client still asks before each paid call unless autopay is on): it pays sandbox time, and by default x402 allowances too
 (`bugnet_x402_budget`, or `bugnet_start` with an allowance). With `key_pays_allowances = false` an
 allowance goes to `pay` instead, or to the pay link without `pay`. With `allowance_pay_to` unset,
 Touch ID (or pay's in-client prompt) is the only check on an allowance sent to `pay`, since no
