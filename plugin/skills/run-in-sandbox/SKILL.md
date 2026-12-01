@@ -18,9 +18,9 @@ such separation.
    request.
 2. Call `bugnet_assess` (free, read-only, starts nothing) with the request as `task`, the repo,
    model or script URL as `source`, the commands you would run as `commands`, your estimate of the
-   whole task in minutes as `expectedMinutes`, the machine as `local` (os, arch, RAM, GPU) when
-   known, and as `needs` any of `preview` (a web app), `secrets` (an API token) or `ssh` the work
-   will use, since a sandbox without them cannot add them.
+   task in minutes as `expectedMinutes`, the machine as `local` (os, arch, RAM, GPU) when known,
+   and as `needs` any of `preview` (a web app), `secrets` (an API token) or `ssh` the work will
+   use, since a sandbox without them cannot add them.
 3. Write the user one or two sentences that name Bugnet, say it can run this on a disposable
    cloud machine, off their computer, give the check's main finding (for example "the
    repo is 3 days old and its installer downloads a binary" or "this model needs about 12 GB of
@@ -46,9 +46,10 @@ such separation.
 
 1. `bugnet_start` with the assessment's `quoteId`, the `packageId`, and the price you told the
    user as `confirmPriceUsd`. Claude Code asks the user to approve. When the check shows
-   `<W> min in one payment: $X`, also pass `minutes` W, so one payment buys the whole task, and
-   `$X` is the price. Stopping early refunds nothing, so buy your best estimate, not a padded one,
-   and extend with `bugnet_extend` only if the work runs over.
+   `<W> min in one payment: $X`, also pass `minutes` W, so one payment buys your estimate, up to
+   the longest window, and `$X` is the price. When it names extensions after the longest window,
+   tell the user those too. Stopping early refunds nothing, so buy your best estimate, not a
+   padded one, and extend with `bugnet_extend` only if the work runs over.
 2. If the result is a payment step, show the user its pay link, then at once call
    `bugnet_redeem` with the `orderId`, `claim` and `quoteId` the step names, without waiting for
    the user. It waits for the payment; if it answers not paid yet, call it again. Never call
@@ -72,8 +73,8 @@ such separation.
    call, an allowance and the total charged now. For example: "No OPENAI_API_KEY. Add your key with
    a secret link, or use agent402.tools at up to $0.01 a call from a $1.00 allowance? That charges
    $1.003 now, including Bugnet's one-time $0.003 fee. Unspent money of $0.01 or more comes back
-   when the sandbox ends." Before start, add the package price. Suggest $1.00 unless the user
-   asks for another amount.
+   when the sandbox ends." Before start, add the package price, or the window's price when you
+   pass minutes. Suggest $1.00 unless the user asks for another amount.
 3. Before start, pass the service in `bugnet_start`'s `x402`, from a quote with
    `needs: ["secrets"]`; after start, call `bugnet_x402_budget`. Pass the service line, and the total you named as `confirmPriceUsd`.
 4. If the result says this is the wallet's first x402 allowance, show the user its sentence in

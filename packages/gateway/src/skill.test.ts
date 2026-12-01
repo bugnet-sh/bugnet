@@ -77,10 +77,18 @@ describe.each(copies)("the run-in-sandbox skill in $path", ({ path, prefix }) =>
         expect(s).not.toMatch(/\b(acmebox|cloudvm)\b/i);
     });
 
-    it("has the agent estimate the whole task and buy that window in one payment", async () => {
+    it("has the agent buy its estimate in one payment, up to the longest window", async () => {
         const s = flat(skill);
-        expect(s).toContain("your estimate of the whole task in minutes as `expectedMinutes`");
-        expect(s).toContain("`<W> min in one payment: $X`, also pass `minutes` W");
+        expect(s).not.toMatch(/whole task/);
+        expect(s).toContain("your estimate of the task in minutes as `expectedMinutes`");
+        expect(s).toContain(
+            "`<W> min in one payment: $X`, also pass `minutes` W, so one payment buys your " +
+                "estimate, up to the longest window, and `$X` is the price. When it names " +
+                "extensions after the longest window, tell the user those too.",
+        );
+        expect(flat(section(skill, keyHeading))).toContain(
+            "Before start, add the package price, or the window's price when you pass minutes.",
+        );
         expect(s).toContain(
             "Stopping early refunds nothing, so buy your best estimate, not a padded one, and " +
                 "extend with `bugnet_extend` only if the work runs over.",

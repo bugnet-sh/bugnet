@@ -363,12 +363,13 @@ in USDC, quoted live. `bugnet_assess` and `bugnet_quote` show the quoted price f
 anything is paid, and `bugnet_status` shows what more time costs. Stopping early does not refund
 the unused time. A small sandbox for ten minutes costs at most a few cents.
 
-**Paying for the whole task.** Your agent passes its estimate of the whole task in minutes to
+**Paying for your estimate at once.** Your agent passes its estimate of the work in minutes to
 `bugnet_assess` or `bugnet_quote`. Where the server sells longer windows, the quote shows one,
 such as `60 min in one payment` with its price, and `bugnet_start` with `minutes` buys it in one
-payment and one approval. Otherwise each payment buys the package's own minutes, and
-`bugnet_extend` adds more. Since stopping early refunds nothing, the agent buys its best
-estimate, not a padded one, and extends only if the work runs over.
+payment and one approval, up to the longest window a server can take now. Work that runs past
+the longest window shows the extensions it needs after it. Otherwise each payment buys the
+package's own minutes, and `bugnet_extend` adds more. Since stopping early refunds nothing, the
+agent buys its best estimate, not a padded one, and extends only if the work runs over.
 
 **The approval click.** The three paid tools, `bugnet_start`, `bugnet_extend` and
 `bugnet_x402_budget`, are marked as tools a person must approve. Claude Code asks you before every
