@@ -332,13 +332,19 @@ describe("bugnet_start with payment windows", () => {
         expect(payments.orders).toEqual([]);
     });
 
-    it("says windows are not open yet when Payments refuses the minutes", async () => {
-        const payments = testPayments((req): OrderResult =>
+    // Payments with its minutes switch off, which would still sell a 10-minute order
+    function minutesOff(): TestPayments {
+        const p: TestPayments = testPayments((req): Promise<OrderResult> | OrderResult =>
             "minutes" in req && req.minutes !== undefined
                 ? { status: "refused", reason: "minutes_not_enabled" }
-                : { status: "refused", reason: "bad_request" },
+                : p.dev.order(req),
         );
-        const { client, deps } = await setup({ payments });
+        return p;
+    }
+
+    it("says windows are not open yet when Payments refuses the minutes, and never retries", async () => {
+        const payments = minutesOff();
+        const { client, deps, seen } = await setup({ payments });
         const r = await callTool(
             client,
             "bugnet_start",
@@ -346,7 +352,27 @@ describe("bugnet_start with payment windows", () => {
         );
         expect(r.isError).toBe(true);
         expect(r.text).toBe(notYet(60));
+        expect(r.structured).toEqual({});
+        // The user approved the window's price, so no 10-minute order is made in its place
         expect(payments.orders).toEqual([expect.objectContaining({ minutes: 60 })]);
+        expect(seen.create).toBeUndefined();
+    });
+
+    it("never retries a refused window as a 10-minute order on the x402 path either", async () => {
+        const payments = minutesOff();
+        const { client, deps, seen } = await setup({ payments, x402: true });
+        const r = await callTool(client, "bugnet_start", {
+            quoteId: signed(deps, {
+                requirements: { ssh: false, preview: false, gpu: false, secrets: true },
+            }),
+            packageId: "small-10m",
+            minutes: 60,
+            confirmPriceUsd: "1.02286",
+            x402: { allowanceUsd: "1.00", services: [testChatLine] },
+        });
+        expect(r.text).toBe(notYet(60));
+        expect(payments.orders).toEqual([expect.objectContaining({ minutes: 60 })]);
+        expect(seen.create).toBeUndefined();
     });
 
     it("never says nothing was charged when the refusal names an order", async () => {
@@ -363,6 +389,7 @@ describe("bugnet_start with payment windows", () => {
         expect(r.isError).toBe(true);
         expect(r.text).not.toMatch(/nothing was charged/);
         expect(r.text).toMatch(/^payment refused: minutes_not_enabled\. Order ord_w buys more/);
+        expect(payments.orders).toHaveLength(1);
     });
 
     it("words a paid order's minutes refusal without saying nothing was charged", async () => {
