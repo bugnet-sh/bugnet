@@ -15,6 +15,7 @@ import {
     x402Fixture,
     type FakeAnswer,
 } from "../testing/harness.ts";
+import { armedTimeouts, endedAfter } from "../testing/timeouts.ts";
 import { loadIndex, type X402Index } from "./index.ts";
 import { solanaNetwork } from "./lines.ts";
 import {
@@ -70,6 +71,7 @@ const stops: (() => void)[] = [];
 afterEach(() => {
     for (const stop of stops.splice(0)) stop();
     vi.useRealTimers();
+    vi.restoreAllMocks();
 });
 
 interface SetupOptions {
@@ -532,7 +534,8 @@ describe("caching and budgets", () => {
             [bazaarUrl("chat completions", "0.10")]: "hang",
         };
         for (const e of sample.services.slice(0, 2)) routes[e.url] = "hang";
-        const { deps } = setup(routes, {
+        const armed = armedTimeouts();
+        const { deps, fake } = setup(routes, {
             toml: 'search_timeout = "500ms"\nprobe_timeout = "500ms"\n',
             index: sample,
         });
@@ -540,7 +543,8 @@ describe("caching and budgets", () => {
         const out = await run(deps, { keyName: "OPENAI_API_KEY" });
         const took = Date.now() - t0;
         expect(took).toBeGreaterThanOrEqual(900);
-        expect(took).toBeLessThan(2_500);
+        // Each hung source and probe ended on its own 500 ms timeout
+        expect(fake.hung.map((h) => endedAfter(armed, h.reason))).toEqual([500, 500, 500]);
         expect(out).toMatchObject({ partial: true, results: [] });
         expect(out.dropped.unreachable).toBe(2);
     });
