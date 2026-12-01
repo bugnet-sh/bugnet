@@ -502,7 +502,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 openPage(pay, paid);
                 return paymentStepResult(paid, quoteId, lead);
             }
-            // A payment may have landed or be settling since the last look, so the page is read again
+            // A payment may have landed or be settling by now, so the page is read once more
             const last =
                 outcome === undefined || outcome === "timeout"
                     ? await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?" as const)
