@@ -14,6 +14,7 @@ import {
     type Timers,
 } from "./autopay.ts";
 import type { BridgePay } from "./bridge.ts";
+import { routeAllowances } from "./keypay.ts";
 import { PaidOrders, type PublicOrderState } from "./orders.ts";
 import { solanaMainnet, usdcMint, type OrderPayer, type PayOutcome } from "./pay.ts";
 import type { RemoteTools } from "./remote.ts";
@@ -188,12 +189,18 @@ interface StandIn extends RemoteTools {
     nextExtend: { open?: Promise<void>; reached?: () => void };
     // The sandbox an order starts, when it is not the test's own handle
     handles: Map<string, string>;
+    // Fields every payment step carries besides the gateway's own
+    stepExtra: Record<string, unknown>;
     // Redeems of a paid start that fail at the transport, before any answer
     startRedeemThrows: number;
 }
 
 function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []): StandIn {
     let n = 0;
+    const withExtra = (step: CallToolResult): CallToolResult => ({
+        ...step,
+        structuredContent: { ...(step.structuredContent as object), ...r.stepExtra },
+    });
     const r: StandIn = {
         calls: [],
         orders: new Map(),
@@ -203,6 +210,7 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
         stop: {},
         nextExtend: {},
         handles: new Map(),
+        stepExtra: {},
         startRedeemThrows: 0,
         instructions: () => undefined,
         listTools: async () => tools as never,
@@ -249,7 +257,7 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
                 const id = `ord_${kind}${++n}`;
                 r.orders.set(id, { paid: false, applied: false, kind });
                 const amount = kind === "extend" ? (r.offer.amount ?? morePrice) : 1_003_000;
-                return paymentStepFor(id, amount, kind, r.offer.payTo, r.offer.network);
+                return withExtra(paymentStepFor(id, amount, kind, r.offer.payTo, r.offer.network));
             }
             if (name === "bugnet_start" || name === "bugnet_redeem") {
                 if (typeof args.orderId === "string") {
@@ -274,7 +282,7 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
                 }
                 const id = `ord_start${++n}`;
                 r.orders.set(id, { paid: false, applied: false, kind: "start" });
-                return paymentStepFor(id, 50_000, "start");
+                return withExtra(paymentStepFor(id, 50_000, "start"));
             }
             if (name === "bugnet_stop") {
                 r.stop.reached?.();
@@ -302,6 +310,8 @@ function fakePayer(remote: StandIn): FakePayer {
     const p: FakePayer = {
         calls: [],
         outcome: { kind: "paid" },
+        // The key signs at once, so it never waits for a person
+        asksPerson: () => false,
         async pay(step, maxMicros) {
             p.calls.push({ orderId: step.orderId, amountMicros: step.amountMicros, maxMicros });
             p.reached?.();
@@ -2017,6 +2027,50 @@ describe("the bridge under autopay", () => {
         s.autopay.touch(handle);
         await s.clock.advance(checkAt, s.autopay);
         expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("checks an order's time left for Touch ID before autopay holds anything", async () => {
+        const s = await started();
+        const person: FakePayer = { ...fakePayer(s.remote), asksPerson: () => true };
+        s.pay.payer = routeAllowances(s.payer, person, false);
+        s.remote.stepExtra = { expiresAt: iso(s.clock.now() + 150_000) };
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_x402_budget",
+            arguments: { handle, amountUsd: "1.00", confirmPriceUsd: "1.003" },
+        });
+        expect(text(r).split("\n")[0]).toBe(
+            "The wallet on this computer did not pay: the order expires too soon to wait for " +
+                "Touch ID.",
+        );
+        expect(person.calls).toEqual([]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+        // The key never waits for a person, so a short life does not stop it
+        const start = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        expect(start.isError).toBeFalsy();
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_start2"]);
+    });
+
+    it("reads an order's deadline from its page before pay waits for Touch ID", async () => {
+        const s = build();
+        const person: FakePayer = { ...fakePayer(s.remote), asksPerson: () => true };
+        s.pay.payer = person;
+        // An order opened earlier, with 2.5 minutes left by Payments' clock
+        s.pay.read = async () => ({
+            state: "unpaid",
+            expiresAt: s.clock.now() + 150_000,
+            now: s.clock.now(),
+        });
+        const b = await bridgeWith(s, false);
+        const r = await b.client.callTool({
+            name: "bugnet_x402_budget",
+            arguments: { handle, amountUsd: "1.00", confirmPriceUsd: "1.003" },
+        });
+        expect(person.calls).toEqual([]);
+        expect(text(r).split("\n")[0]).toContain("the order expires too soon to wait for Touch ID");
     });
 
     it("pays a start order it opened itself when the agent names it again", async () => {

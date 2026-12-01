@@ -237,7 +237,12 @@ export function routeAllowances(
     other: OrderPayer | null,
     keyPaysAllowances: boolean,
 ): OrderPayer {
+    const keyPays = (step: PaymentStep) => keyPaysAllowances || !isAllowanceStep(step);
     return {
+        asksPerson(step) {
+            if (keyPays(step)) return key.asksPerson?.(step) ?? true;
+            return other?.asksPerson?.(step) ?? false;
+        },
         pay(step, maxMicros, onProgress, opts) {
             if (keyPaysAllowances || !isAllowanceStep(step)) {
                 return key.pay(step, maxMicros, onProgress, opts);
@@ -264,6 +269,11 @@ export class KeyPayer implements OrderPayer {
 
     constructor(opts: KeyPayerOptions) {
         this.opts = opts;
+    }
+
+    // The key signs at once and never waits for a person
+    asksPerson(): boolean {
+        return false;
     }
 
     async pay(step: PaymentStep, maxMicros: number): Promise<PayOutcome> {

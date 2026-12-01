@@ -280,6 +280,21 @@ function settle(
     return withAfterPayment(r, step);
 }
 
+// The step's deadline, else the page's on Payments' clock, else an allowance's 5-minute life
+async function orderLife(
+    pay: BridgePay,
+    sc: Record<string, unknown> | undefined,
+    orderId: string,
+    allowance: boolean,
+    now: number,
+): Promise<number | undefined> {
+    const given = typeof sc?.expiresAt === "string" ? Date.parse(sc.expiresAt) : NaN;
+    if (Number.isFinite(given)) return given - now;
+    const read = await pay.read?.(orderId, AbortSignal.timeout(10_000)).catch(() => null);
+    if (read?.expiresAt !== undefined) return read.expiresAt - (read.now ?? now);
+    return allowance ? allowanceLifeMs : undefined;
+}
+
 // The state, or "late" for a settling read past the order's deadline, or "?" when unreadable
 async function readOrder(
     pay: BridgePay,
@@ -769,6 +784,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         }
         // The user may already be paying at the link, so the wallet never pays the order too
         if (orders.linkOpened(paid.orderId)) return linkPath(paid, { kind: "linked" });
+        const payStep: PaymentStep = allowance ? { ...paid, allowance: true } : paid;
+        // A person must answer within the order's life and still leave time to pay at its link
+        let payWait: number | undefined;
+        if (pay.payer.asksPerson?.(payStep) ?? true) {
+            const sc = (result as CallToolResult).structuredContent as Record<string, unknown>;
+            const life = await orderLife(pay, sc, paid.orderId, allowance, deps.now());
+            if (life !== undefined) {
+                payWait = Math.min(payTimeoutMs, life - linkRoomMs);
+                if (payWait < minPayWaitMs) return linkPath(paid, { kind: "short" });
+            }
+        }
         const auto = deps.autopay;
         if (auto) {
             const gate = await auto.gate(name as PaidTool, args, result as CallToolResult, paid);
@@ -778,27 +804,12 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 return linkPath(paid, { kind: "outcome", outcome });
             }
         }
-        // An unanswered Touch ID must leave time to pay at the link before the order expires
-        const sc = (result as CallToolResult).structuredContent as { expiresAt?: unknown };
-        const given = typeof sc.expiresAt === "string" ? Date.parse(sc.expiresAt) : NaN;
-        const expiresAt = Number.isFinite(given)
-            ? given
-            : allowance
-              ? deps.now() + allowanceLifeMs
-              : undefined;
-        const payWait =
-            expiresAt === undefined
-                ? undefined
-                : Math.min(payTimeoutMs, expiresAt - linkRoomMs - deps.now());
-        if (payWait !== undefined && payWait < minPayWaitMs) {
-            return linkPath(paid, { kind: "short" });
-        }
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
         // The outcome is recorded as it lands, even when this call is already gone
         const flight = pay.payer
             .pay(
-                allowance ? { ...paid, allowance: true } : paid,
+                payStep,
                 // Autopay held exactly the order's amount in the task, so pay may pay no more
                 auto ? paid.amountMicros : maxPaymentMicros([confirmed!]),
                 () => progress.note(waitingInPay),

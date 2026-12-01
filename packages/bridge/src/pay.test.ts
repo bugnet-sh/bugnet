@@ -419,6 +419,16 @@ describe("PayCli", () => {
         });
     });
 
+    it("gives the retry only what is left of one wait, and skips it when too little is", async () => {
+        // Each look at the clock moves it 2 s, so after the first attempt under a minute is left
+        let t = 1_000_000;
+        const now = () => (t += 2_000);
+        const r = await run({ BUGNET_FAKE_PAY_NETWORK_BUG: "1" }, { now }, 61_000);
+        expect(r.starts).toBe(1);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
+        expect(r.lines.map((l) => JSON.parse(l).msg)).toContain("pay not retried, too little time");
+    });
+
     it("waits no longer than the order's life allows when the call says so", async () => {
         const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, {}, 300);
         expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });

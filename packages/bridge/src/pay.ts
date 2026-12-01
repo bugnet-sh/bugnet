@@ -216,6 +216,8 @@ export const linkRoomMs = 2 * 60_000;
 export const minPayWaitMs = 60_000;
 
 export interface OrderPayer {
+    // True when paying this step waits for a person, as Touch ID does, absent counts as true
+    asksPerson?(step: PaymentStep): boolean;
     pay(
         step: PaymentStep,
         maxMicros: number,
@@ -230,6 +232,8 @@ export interface PayCliOptions {
     env: NodeJS.ProcessEnv;
     // The variable named by wallet_env, kept out of pay's environment
     walletEnv?: string | null;
+    // The clock pay's one wait is measured on, replaced in tests
+    now?: () => number;
     log: Log;
     timeoutMs?: number;
     progressMs?: number;
@@ -243,6 +247,10 @@ export class PayCli implements OrderPayer {
         this.opts = opts;
     }
 
+    asksPerson(): boolean {
+        return true;
+    }
+
     async pay(
         step: PaymentStep,
         maxMicros: number,
@@ -250,13 +258,19 @@ export class PayCli implements OrderPayer {
         opts: PayOptions = {},
     ): Promise<PayOutcome> {
         const { log } = this.opts;
+        const now = this.opts.now ?? Date.now;
         log.info("pay started", { orderId: step.orderId });
-        const wait = opts.timeoutMs ?? this.opts.timeoutMs ?? payTimeoutMs;
+        // One end for every attempt, start-up included, so the retry never adds a second wait
+        const end = now() + (opts.timeoutMs ?? this.opts.timeoutMs ?? payTimeoutMs);
         const args = payArgs(this.opts.origin, maxMicros);
-        let answer = await this.attempt(step, args, onProgress, wait);
+        let answer = await this.attempt(step, args, onProgress, end);
         if (answer.text !== null && networkBug.test(answer.text)) {
-            log.info("pay retried without its limits", { orderId: step.orderId });
-            answer = await this.attempt(step, ["mcp"], onProgress, wait);
+            if (end - now() < minPayWaitMs) {
+                log.info("pay not retried, too little time", { orderId: step.orderId });
+            } else {
+                log.info("pay retried without its limits", { orderId: step.orderId });
+                answer = await this.attempt(step, ["mcp"], onProgress, end);
+            }
         }
         const outcome = answer.outcome;
         log.info("pay finished", {
@@ -272,8 +286,9 @@ export class PayCli implements OrderPayer {
         step: PaymentStep,
         args: string[],
         onProgress: () => void,
-        wait: number,
+        end: number,
     ): Promise<{ outcome: PayOutcome; text: string | null }> {
+        const left = () => end - (this.opts.now ?? Date.now)();
         const transport = new StdioClientTransport({
             command: this.opts.command,
             args,
@@ -289,13 +304,16 @@ export class PayCli implements OrderPayer {
         );
         let ticker: NodeJS.Timeout | undefined;
         try {
-            const tool = await this.start(client, transport);
+            const tool = await this.start(client, transport, left);
             if (typeof tool !== "string") return { outcome: tool, text: null };
+            // pay was never asked to pay, so nothing can have moved
+            if (left() <= 0)
+                return { outcome: { kind: "unavailable", reason: "start" }, text: null };
             ticker = setInterval(onProgress, this.opts.progressMs ?? progressEveryMs);
             try {
                 const res = await client.callTool(
                     { name: tool, arguments: { url: step.payUrl } },
-                    { timeout: wait },
+                    { timeout: left() },
                 );
                 const text = (res.content as { type: string; text?: string }[])
                     .map((c) => (c.type === "text" ? (c.text ?? "") : ""))
@@ -314,10 +332,12 @@ export class PayCli implements OrderPayer {
     private async start(
         client: Client,
         transport: StdioClientTransport,
+        left: () => number,
     ): Promise<string | PayOutcome> {
+        const bound = () => Math.max(1, Math.min(payStartTimeoutMs, left()));
         try {
-            await client.connect(transport, { timeout: payStartTimeoutMs });
-            const { tools } = await client.listTools(undefined, { timeout: payStartTimeoutMs });
+            await client.connect(transport, { timeout: bound() });
+            const { tools } = await client.listTools(undefined, { timeout: bound() });
             const tool =
                 tools.find((t) => t.name === "curl") ?? tools.find((t) => t.name === "pay.curl");
             if (!tool) return { kind: "unavailable", reason: "no_curl" };
