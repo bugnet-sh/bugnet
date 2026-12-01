@@ -215,6 +215,13 @@ export function windowText(w: WindowShown): string | null {
     return `${base} (the longest window)${then}`;
 }
 
+// The router counts its extensions from the package's own minutes, which a window replaces
+function afterWindowWarning(v: PackageView): string[] {
+    const n = v.extensionsAfterWindow;
+    if (v.windowCovers !== false || n === undefined || n <= 0) return [];
+    return [`The run needs ${n} extension${n === 1 ? "" : "s"} after the window`];
+}
+
 export function windowGuide(covers: boolean, x402: boolean): string {
     const price = x402 ? "its price, plus any x402 allowance and fee," : "its price";
     return (
@@ -554,10 +561,15 @@ export async function buildQuote(
     const available = byPrice.filter((v) => v.available);
     const notOpen = available.length === 0 && needsNotOpen(views);
     const codes = new Set(est.warnings.map((w) => w.code));
+    const picked = available.find((v) => v.id === est.recommendedPackageId);
     const warnings = est.warnings
         // The router calls fitting but closed packages busy, though here a need closes them
         .filter((w) => !(notOpen && w.code === WarningCode.BUSY))
-        .map((w) => sentenceOf(w.message))
+        .flatMap((w) =>
+            w.code === WarningCode.NEEDS_EXTENSION && picked?.windowMinutes !== undefined
+                ? afterWindowWarning(picked)
+                : [sentenceOf(w.message)],
+        )
         .filter(Boolean);
     if (requirements.gpu && !notOpen && !codes.has(WarningCode.NEEDS_GPU)) {
         if (!available.some((p) => p.gpuCount > 0)) {

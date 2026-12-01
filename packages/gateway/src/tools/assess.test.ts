@@ -448,6 +448,39 @@ describe("bugnet_assess with the router's estimator", () => {
         );
     });
 
+    const needsExtensions = (n: number) => ({
+        code: WarningCode.NEEDS_EXTENSION,
+        message: `The run needs ${n} extensions`,
+    });
+    const coveringGuide = (x402: boolean) =>
+        "To buy a window in one payment, pass its minutes to bugnet_start and " +
+        (x402 ? "its price, plus any x402 allowance and fee," : "its price") +
+        " as confirmPriceUsd. Extend only if the work runs over, since stopping early refunds " +
+        "nothing.";
+
+    it("names the x402 allowance and fee in the guide only while x402 is on", async () => {
+        for (const x402 of [false, true]) {
+            const on = await assessLonger(
+                { estimate: () => longer(true) },
+                `[payments]\nwindows = true${x402 ? "\n[x402]\nenabled = true" : ""}`,
+            );
+            expect(on.text.split("\n"), String(x402)).toContain(coveringGuide(x402));
+        }
+    });
+
+    it("drops the extensions warning beside a covering window, and only with windows on", async () => {
+        const warned = () => {
+            const e = longer(true);
+            return { ...e, warnings: [...e.warnings, needsExtensions(2)] };
+        };
+        const off = await assessLonger({ estimate: warned });
+        expect(off.text.split("\n")).toContain("Warning: The run needs 2 extensions.");
+        const on = await assessLonger({ estimate: warned }, "[payments]\nwindows = true");
+        expect(on.text).not.toMatch(/needs 2 extensions/);
+        expect(on.text.split("\n")).toContain("Warning: The model is gated.");
+        expect(on.text.split("\n")).toContain(coveringGuide(false));
+    });
+
     it("keeps the extensions after a window capped below the work", async () => {
         const capped = floored({
             options: [
@@ -467,6 +500,7 @@ describe("bugnet_assess with the router's estimator", () => {
                 minutes: 240,
                 gpu: GpuNeed.REQUIRED,
             },
+            warnings: [needsExtensions(7)],
         });
         const on = await assessLonger({ estimate: () => capped }, "[payments]\nwindows = true");
         const lines = on.text.split("\n");
@@ -480,6 +514,8 @@ describe("bugnet_assess with the router's estimator", () => {
                 "the extensions after it too.",
         );
         expect(on.text).not.toMatch(/Extend only if the work runs over/);
+        expect(lines).toContain("Warning: The run needs 5 extensions after the window.");
+        expect(on.text).not.toMatch(/needs 7 extensions/);
     });
 
     it("keeps the assessor's sizing for what the router's floor leaves unknown", async () => {

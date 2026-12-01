@@ -942,6 +942,53 @@ describe("bugnet_quote with payment windows", () => {
         expect(pkg(r.structured, "small-10m").maxWindowMinutes).toBe(10);
     });
 
+    const needsExtensions = (n: number) => ({
+        code: WarningCode.NEEDS_EXTENSION,
+        message: `The run needs ${n} extensions`,
+    });
+
+    it("drops the router's extensions warning beside a window that covers the work", async () => {
+        const init = windowed({
+            recommendedPackageId: "small-10m",
+            warnings: [needsExtensions(2)],
+        });
+        const off = await setup(answer(init));
+        const r0 = await callTool<Quote>(off.client, "bugnet_quote", { expectedMinutes: 30 });
+        expect(r0.structured.warnings).toEqual(["The run needs 2 extensions"]);
+        expect(r0.text.split("\n")).toContain("Warning: The run needs 2 extensions.");
+        const { client } = await setup(answer(init), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 30 });
+        expect(r.structured.warnings).toEqual([]);
+        expect(r.text).not.toMatch(/needs 2 extensions/);
+        expect(r.text).toContain(guide);
+    });
+
+    it("counts the router's extensions warning from the end of a capped window", async () => {
+        const init = capped();
+        init.warnings = [needsExtensions(23)];
+        const { client } = await setup(answer(init), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 240 });
+        expect(r.structured.warnings).toEqual(["The run needs 12 extensions after the window"]);
+        expect(r.text.split("\n")).toContain(
+            "Warning: The run needs 12 extensions after the window.",
+        );
+        expect(r.text).not.toMatch(/needs 23 extensions/);
+        const unknown = capped(5);
+        unknown.warnings = [needsExtensions(5)];
+        const u = await setup(answer(unknown), on);
+        const r2 = await callTool<Quote>(u.client, "bugnet_quote", { expectedMinutes: 240 });
+        // The window line already says extensions follow it, without a count to trust
+        expect(r2.structured.warnings).toEqual([]);
+    });
+
+    it("keeps the router's extensions warning when the pick shows no window", async () => {
+        const init = windowed({ warnings: [needsExtensions(2)] });
+        const { client } = await setup(answer(init), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 30 });
+        expect(r.structured.recommended?.packageId).toBe("small-30m");
+        expect(r.structured.warnings).toEqual(["The run needs 2 extensions"]);
+    });
+
     it("adds the x402 allowance and fee to the guide when x402 is on", async () => {
         const { client } = await setup(answer(windowed()), `${on}\n[x402]\nenabled = true`);
         const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
