@@ -5,6 +5,7 @@ import { cleanText, looksLikeText, untrustedLabel } from "../sanitize.ts";
 import { copyBackLine } from "../x402/render.ts";
 import { activeX402Hosts } from "../x402/status.ts";
 import { homePath, ok, okBody, sandboxFailure, type Register, handleInput } from "./common.ts";
+import { timeLeftLine } from "./timeleft.ts";
 
 const pathInput = z
     .string()
@@ -58,8 +59,9 @@ export const registerFileTools: Register = (server, deps) => {
                     (res.truncated ? " (the listing stopped at its limit)" : "");
                 const rest =
                     more > 0 ? `...and ${more} more, list a subdirectory to see them.` : "";
-                const text = [`${head}:`, ...lines, rest].filter(Boolean).join("\n");
-                const summary = [`${head}, in entries.`, rest].filter(Boolean).join("\n");
+                const near = await timeLeftLine(deps, args.handle);
+                const text = [`${head}:`, ...lines, rest, near].filter(Boolean).join("\n");
+                const summary = [`${head}, in entries.`, rest, near].filter(Boolean).join("\n");
                 return okBody(text, summary, { entries, truncated: res.truncated || more > 0 });
             } catch (e) {
                 return sandboxFailure(deps, args.handle, e, "list files", noPath);
@@ -99,10 +101,12 @@ export const registerFileTools: Register = (server, deps) => {
                     ? cleanText(new TextDecoder().decode(res.data))
                     : Buffer.from(res.data).toString("base64");
                 const next = args.offset + res.data.length;
+                const near = await timeLeftLine(deps, args.handle);
                 const head = [
                     `${res.data.length} bytes of ${args.path} from offset ${args.offset}` +
                         (res.eof ? ", end of file." : `, more from offset ${next}.`),
                     ...(hosts.length > 0 ? [copyBackLine(hosts)] : []),
+                    ...(near ? [near] : []),
                     isText ? untrustedLabel : "Binary content, base64 encoded:",
                 ];
                 const text = [...head, body].join("\n");
@@ -157,7 +161,11 @@ export const registerFileTools: Register = (server, deps) => {
                     mode: args.mode ? Number.parseInt(args.mode, 8) : 0,
                 });
                 const size = Number(res.size);
-                return ok(`Wrote ${size} bytes to ${args.path}.`, { path: args.path, size });
+                const near = await timeLeftLine(deps, args.handle);
+                return ok(`Wrote ${size} bytes to ${args.path}.${near ? `\n${near}` : ""}`, {
+                    path: args.path,
+                    size,
+                });
             } catch (e) {
                 const reason = reasonOf(e);
                 if (reason === "FILE_NOT_FOUND" || reason === "not_found") {

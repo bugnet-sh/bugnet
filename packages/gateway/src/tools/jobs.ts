@@ -18,6 +18,7 @@ import {
     type Register,
     handleInput,
 } from "./common.ts";
+import { timeLeftLine } from "./timeleft.ts";
 
 const jobStateName: Record<JobState, string> = {
     [JobState.UNSPECIFIED]: "unknown",
@@ -233,6 +234,7 @@ export const registerJobTools: Register = (server, deps) => {
                     startedAt: started,
                     budget,
                 });
+                const near = await timeLeftLine(deps, args.handle, budget);
                 const state = jobStateName[res.state];
                 const done = res.state !== JobState.RUNNING;
                 const head = done
@@ -244,6 +246,7 @@ export const registerJobTools: Register = (server, deps) => {
                     oomLine(res.oomKilled, 0),
                     res.truncated ? "Earlier output was dropped from the stream." : "",
                     ...hints,
+                    near,
                     out.text || err.text ? untrustedLabel : "",
                 ];
                 const text = [
@@ -341,6 +344,7 @@ export const registerJobTools: Register = (server, deps) => {
                     startedAt: null,
                     budget,
                 });
+                const near = await timeLeftLine(deps, args.handle, budget);
                 const finished = exit as {
                     code: number;
                     oomKilled: boolean;
@@ -354,6 +358,7 @@ export const registerJobTools: Register = (server, deps) => {
                     finished ? oomLine(finished.oomKilled, finished.peakMemoryMib) : "",
                     skipped ? "Some output was skipped, the full log stays in the sandbox." : "",
                     ...hints,
+                    near,
                     out.text || err.text ? untrustedLabel : "No new output.",
                 ];
                 const text = [
