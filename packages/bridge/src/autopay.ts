@@ -237,13 +237,14 @@ type Stop =
     | { code: "cap"; hit: CapHit }
     | { code: "lifetime"; step?: PaymentStep }
     | { code: "payment"; why: NotPaid }
-    | { code: "unconfirmed"; step: PaymentStep; detail: string }
+    | { code: "unconfirmed"; step: PaymentStep; detail: string; byHand: boolean }
     | { code: "unsure"; step: PaymentStep }
     | { code: "review"; step: PaymentStep }
     | { code: "gone"; text: string }
-    | { code: "ended"; step: PaymentStep }
-    | { code: "refunded"; step: PaymentStep; detail: string }
-    | { code: "terms" };
+    | { code: "ended"; step: PaymentStep; byHand: boolean }
+    | { code: "refunded"; step: PaymentStep; detail: string; byHand: boolean }
+    | { code: "terms" }
+    | { code: "uncounted" };
 
 // Ends auto-extend for this deadline only, never for good
 type Park =
@@ -398,13 +399,13 @@ export class Autopay {
             });
             return true;
         } catch {
-            await this.untie(handle, "autopay_ledger");
+            await this.untie(handle, "autopay_ledger", { code: "uncounted" });
             return false;
         }
     }
 
     // A sandbox whose spend cannot be told is never tracked or autopaid again
-    private async untie(handle: string, why: Untie): Promise<void> {
+    private async untie(handle: string, why: Untie, said?: Stop): Promise<void> {
         this.untiedHandles.set(handle, why);
         this.deps.log.warn("autopay task not tied", { handle: handleTag(handle), reason: why });
         await this.deps.tasks.markUntied(handle).catch(() => {
@@ -412,6 +413,7 @@ export class Autopay {
         });
         const t = this.tracked.get(handle);
         if (!t) return;
+        if (said) return this.stop(handle, t, said);
         if (why === "autopay_terms") return this.stop(handle, t, { code: "terms" });
         const outcome = { kind: "unavailable" as const, reason: why };
         this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
@@ -746,9 +748,16 @@ export class Autopay {
                 line = `${head}: ${why.text}${this.endsAt(t)}`;
                 break;
             case "ended":
+                line = why.byHand
+                    ? `${head}: the sandbox ended before the order the user paid at its link ` +
+                      `(${why.step.orderId}) was applied.${spentOrderText(why.step)}`
+                    : `${head}: it paid order ${why.step.orderId} for more time, but the sandbox ` +
+                      `ended first.${spentOrderText(why.step)}`;
+                break;
+            case "uncounted":
                 line =
-                    `${head}: it paid order ${why.step.orderId} for more time, but the sandbox ` +
-                    `ended first.${spentOrderText(why.step)}`;
+                    `${head}: it could not record the extension the user paid at its link in its ` +
+                    `task ledger.${this.endsAt(t)}`;
                 break;
             case "terms":
                 line =
@@ -756,15 +765,19 @@ export class Autopay {
                     `paying for this sandbox.${this.endsAt(t)}`;
                 break;
             case "refunded":
-                line =
-                    `${head}: it paid order ${why.step.orderId} for more time, but Bugnet ` +
-                    "did not " +
-                    `apply it (${why.detail}).${spentOrderText(why.step)}`;
+                line = why.byHand
+                    ? `${head}: the order the user paid at its link (${why.step.orderId}) was ` +
+                      `not applied (${why.detail}).${spentOrderText(why.step)}`
+                    : `${head}: it paid order ${why.step.orderId} for more time, but Bugnet ` +
+                      `did not apply it (${why.detail}).${spentOrderText(why.step)}`;
                 break;
             case "unconfirmed":
-                line =
-                    `${head}: it paid order ${why.step.orderId} for more time, but the ` +
-                    `extension was not confirmed (${why.detail}).${afterPaymentText(why.step)}`;
+                line = why.byHand
+                    ? `${head}: the extension from the order the user paid at its link ` +
+                      `(${why.step.orderId}) was not confirmed (${why.detail}).` +
+                      afterPaymentText(why.step)
+                    : `${head}: it paid order ${why.step.orderId} for more time, but the ` +
+                      `extension was not confirmed (${why.detail}).${afterPaymentText(why.step)}`;
                 break;
         }
         this.deps.log.warn("autopay stopped", log);
@@ -1078,10 +1091,15 @@ export class Autopay {
             if (this.untiedHandles.has(handle)) return;
             return this.extended(handle, t, again, paidAsk, byHand);
         }
+        // An order the task lacks was paid by hand, so its stop line never says autopay paid it
+        const lacked = await this.deps.tasks
+            .has(handleTask(handle), step.orderId)
+            .catch(() => true);
+        const byHand = lacked === false;
         // No answer in time may still have applied it, so the paid order stays held for the agent
         if (again === null) {
             const detail = "Bugnet's gateway did not answer in time";
-            return this.stop(handle, t, { code: "unconfirmed", step, detail });
+            return this.stop(handle, t, { code: "unconfirmed", step, detail, byHand });
         }
         const sc = again.structuredContent as { refusal?: unknown; reason?: unknown } | undefined;
         const refusal = typeof sc?.refusal === "string" ? sc.refusal : null;
@@ -1098,13 +1116,13 @@ export class Autopay {
             (await this.endedNow(handle, t));
         if (ended) {
             orders.drop(step.orderId);
-            return this.stop(handle, t, { code: "ended", step });
+            return this.stop(handle, t, { code: "ended", step, byHand });
         }
         if (spent) {
             orders.drop(step.orderId);
-            return this.stop(handle, t, { code: "refunded", step, detail });
+            return this.stop(handle, t, { code: "refunded", step, detail, byHand });
         }
-        return this.stop(handle, t, { code: "unconfirmed", step, detail });
+        return this.stop(handle, t, { code: "unconfirmed", step, detail, byHand });
     }
 
     // One free status read, true only when it says the sandbox is gone

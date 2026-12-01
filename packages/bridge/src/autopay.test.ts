@@ -1974,9 +1974,8 @@ describe("the bridge under autopay", () => {
     );
 
     const ledgerStop = (end: number) =>
-        "Autopay stopped extending this sandbox. The wallet on this computer did not pay: " +
-        "autopay could not read or write its task ledger in ~/.config/bugnet/tasks. " +
-        `It ends at ${iso(end)}.`;
+        "Autopay stopped extending this sandbox: it could not record the extension the user " +
+        `paid at its link in its task ledger. It ends at ${iso(end)}.`;
 
     it.each([
         ["auto-extend applies it", "timer"],
@@ -2012,6 +2011,48 @@ describe("the bridge under autopay", () => {
             expect(s.payer.calls).toHaveLength(paidByKey);
         },
     );
+
+    it.each([
+        [
+            "its redeem was not confirmed",
+            "lost",
+            "Autopay stopped extending this sandbox: the extension from the order the user paid " +
+                "at its link (ord_extend1) was not confirmed (extend: the sandbox service did not " +
+                "confirm the extension.). Order ord_extend1 is paid: call bugnet_extend again with " +
+                `orderId "ord_extend1" and claim "${claim}" to use it, and never pay it again.`,
+        ],
+        [
+            "Bugnet refused and refunded it",
+            "refunded",
+            "Autopay stopped extending this sandbox: the order the user paid at its link " +
+                "(ord_extend1) was not applied (extend: the price of more time changed.). Order " +
+                `ord_extend1 (claim "${claim}") can no longer be used. If it was paid, it is ` +
+                "refunded automatically, so do not pay it again.",
+        ],
+        [
+            "the sandbox ended first",
+            "ended",
+            "Autopay stopped extending this sandbox: the sandbox ended before the order the user " +
+                `paid at its link (ord_extend1) was applied. Order ord_extend1 (claim "${claim}") ` +
+                "can no longer be used. If it was paid, it is refunded automatically, so do not " +
+                "pay it again.",
+        ],
+    ] as const)("never says autopay paid a hand-paid extension when %s", async (_n, how, line) => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.remote.statusFails = 1;
+        await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        if (how === "lost") s.remote.redeemFails = true;
+        else if (how === "refunded") {
+            s.remote.redeemAnswer = failed("extend: the price of more time changed.", {
+                refusal: "abandoned",
+            });
+        } else s.remote.redeemAnswer = failed("extend: this sandbox has ended.");
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)).toEqual([line]);
+        expect(s.payer.calls).toEqual([]);
+    });
 
     it("counts an order autopay opened and the user then paid by hand, without untying", async () => {
         const s = await started();
