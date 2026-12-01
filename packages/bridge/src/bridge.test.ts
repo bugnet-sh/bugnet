@@ -2254,13 +2254,13 @@ describe.each(promptClients)("paying through the pay prompt of %s", (_n, client)
         return { r, b };
     };
 
-    it("reads the page after the user closed the prompt and starts the sandbox", async () => {
+    it("reads the page after the user closed the prompt and paid", async () => {
         const { r, b } = await closedPrompt("paid");
         expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
         expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
     });
 
-    it("reads the page after the user closed the prompt and says a payment is settling", async () => {
+    it("reads the page after the user closed the prompt and settling", async () => {
         const { r } = await closedPrompt("settling");
         expect(r).toEqual(expect.objectContaining(redeemLaterResult(standInStep, "q", "settling")));
     });
