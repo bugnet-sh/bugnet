@@ -206,7 +206,7 @@ describe("key payer", () => {
 
     it("counts a server error after submit as spent and unknown", async () => {
         const { fetcher } = fakePayments(offer(), () => Response.json({}, { status: 502 }));
-        expect(await payer(fetcher).pay(step, 50_000)).toEqual({ kind: "unknown" });
+        expect(await payer(fetcher).pay(step, 50_000)).toEqual({ kind: "unknown", by: "key" });
         expect(await ledger.spentToday()).toBe(50_000);
     });
 

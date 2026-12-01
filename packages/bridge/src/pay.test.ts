@@ -387,11 +387,16 @@ describe("PayCli", () => {
             kind: "declined",
             reason: "order_expired",
         });
+        // Only pay's own unknowns may name Touch ID to the user
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: "Touch ID was cancelled" })).outcome).toEqual({
             kind: "unknown",
+            by: "pay",
         });
         const other = JSON.stringify({ paid: true, orderId: "ord_other" });
-        expect((await run({ BUGNET_FAKE_PAY_ANSWER: other })).outcome).toEqual({ kind: "unknown" });
+        expect((await run({ BUGNET_FAKE_PAY_ANSWER: other })).outcome).toEqual({
+            kind: "unknown",
+            by: "pay",
+        });
         // Port 8, the pay link's other answers to a request carrying a payment
         const busy = JSON.stringify({ refused: "too_many_requests" });
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: busy })).outcome).toEqual({
@@ -401,12 +406,13 @@ describe("PayCli", () => {
         const settling = JSON.stringify({ state: "settling", orderId: step.orderId });
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: settling })).outcome).toEqual({
             kind: "unknown",
+            by: "pay",
         });
     });
 
     it("answers unknown when pay outlives its timeout, since it may have paid", async () => {
         const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, { timeoutMs: 300 });
-        expect(r.outcome).toEqual({ kind: "unknown" });
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
     });
 });
 

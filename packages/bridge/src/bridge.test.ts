@@ -1710,7 +1710,8 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
     });
 
     it.each([
-        ["Touch ID cancelled or ignored", { kind: "unknown" }],
+        ["Touch ID cancelled or ignored", { kind: "unknown", by: "pay" }],
+        ["a key payment with no clear answer", { kind: "unknown", by: "key" }],
         ["a short wallet", { kind: "declined", reason: "payment_invalid" }],
         ["a transient refusal", { kind: "declined", reason: "payer_busy" }],
         ["a lasting refusal", { kind: "declined", reason: "payer_blocked" }],

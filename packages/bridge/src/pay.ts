@@ -201,7 +201,8 @@ export type PayOutcome =
     | { kind: "paid" }
     | { kind: "declined"; reason: string }
     | { kind: "unavailable"; reason: string }
-    | { kind: "unknown" };
+    // by names the payer, since only pay asks for Touch ID
+    | { kind: "unknown"; by?: "pay" | "key" };
 
 export interface OrderPayer {
     pay(step: PaymentStep, maxMicros: number, onProgress: () => void): Promise<PayOutcome>;
@@ -240,7 +241,7 @@ export class PayCli implements OrderPayer {
             outcome: outcome.kind,
             ...(outcome.kind === "unavailable" ? { reason: outcome.reason } : {}),
         });
-        return outcome;
+        return outcome.kind === "unknown" ? { kind: "unknown", by: "pay" } : outcome;
     }
 
     // One pay process, its outcome, and its curl text when it answered

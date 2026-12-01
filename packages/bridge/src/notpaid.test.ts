@@ -6,9 +6,14 @@ const lead = "The wallet on this computer did not pay: ";
 describe("why the wallet on this computer did not pay", () => {
     it.each([
         [
-            { kind: "outcome", outcome: { kind: "unknown" } },
-            "Touch ID was cancelled or not answered, or the wallet gave no answer.",
+            { kind: "outcome", outcome: { kind: "unknown", by: "pay" } },
+            "Touch ID was cancelled or not answered, or pay gave no answer.",
         ],
+        [
+            { kind: "outcome", outcome: { kind: "unknown", by: "key" } },
+            "the wallet key got no clear answer from Payments.",
+        ],
+        [{ kind: "outcome", outcome: { kind: "unknown" } }, "the wallet gave no clear answer."],
         [
             { kind: "outcome", outcome: { kind: "declined", reason: "payment_invalid" } },
             "Payments refused the payment as invalid (payment_invalid), most often because the " +

@@ -17,7 +17,9 @@ function code(reason: string): string {
 function outcomeCause(outcome: NotPaid & { kind: "outcome" }): string {
     const o = outcome.outcome;
     if (o.kind === "unknown") {
-        return "Touch ID was cancelled or not answered, or the wallet gave no answer";
+        if (o.by === "pay") return "Touch ID was cancelled or not answered, or pay gave no answer";
+        if (o.by === "key") return "the wallet key got no clear answer from Payments";
+        return "the wallet gave no clear answer";
     }
     const reason = code(o.reason);
     if (reason === "key_payment_cap") return `the price is above max_payment_usd (${reason})`;

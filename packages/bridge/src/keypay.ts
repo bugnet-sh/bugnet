@@ -275,7 +275,7 @@ export class KeyPayer implements OrderPayer {
             outcome: outcome.kind,
             ...("reason" in outcome ? { reason: outcome.reason } : {}),
         });
-        return outcome;
+        return outcome.kind === "unknown" ? { kind: "unknown", by: "key" } : outcome;
     }
 
     private async attempt(step: PaymentStep, maxMicros: number): Promise<PayOutcome> {
