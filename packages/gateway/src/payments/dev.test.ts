@@ -65,6 +65,7 @@ describe("port v2 names", () => {
             "description_too_long",
             "allowance_ceiling",
             "allowance_pool_full",
+            "minutes_not_enabled",
         ]);
     });
 
@@ -106,6 +107,35 @@ describe("DevPayments by default", () => {
             amount_micros: 50_000,
             expires_at: "2026-11-05T12:10:00.000Z",
         });
+    });
+
+    it("signs a start order's minutes into its token, and leaves them out when unset", async () => {
+        const dev = new DevPayments(seed, 600_000, () => testNow);
+        const r = await dev.order({ ...start, minutes: 60, orderId: "o_win" });
+        expect(r.status).toBe("paid");
+        expect(tokenClaims((r as { orderToken: string }).orderToken)).toEqual({
+            order_id: "o_win",
+            kind: "start",
+            package_id: "small-10m",
+            amount_micros: 50_000,
+            minutes: 60,
+            expires_at: "2026-11-05T12:10:00.000Z",
+        });
+        expect(await dev.order({ orderId: "o_win", claim })).toEqual(r);
+        const plain = await dev.order({ ...start, orderId: "o_plain" });
+        expect(tokenClaims((plain as { orderToken: string }).orderToken)).not.toHaveProperty(
+            "minutes",
+        );
+    });
+
+    it.each([
+        ["on an extend order", { ...extend, minutes: 60 }],
+        ["under 10", { ...start, minutes: 9 }],
+        ["over 1440", { ...start, minutes: 1441 }],
+        ["not whole", { ...start, minutes: 60.5 }],
+    ])("refuses minutes %s as bad_request, as Payments does", async (_n, req) => {
+        const dev = new DevPayments(seed, 600_000, () => testNow);
+        expect(await dev.order(req)).toEqual({ status: "refused", reason: "bad_request" });
     });
 
     it("carries handleSha256 on extend orders", async () => {
@@ -215,6 +245,24 @@ describe("DevPayments asking for payment", () => {
             orderId: a.orderId,
             reason: "terms_mismatch",
         });
+    });
+
+    it("counts minutes among an order's terms", async () => {
+        const dev = requiring(clock);
+        const a = created(await dev.order({ ...start, minutes: 60, idempotencyKey: key16 }));
+        expect(await dev.order({ ...start, minutes: 30, idempotencyKey: key16 })).toEqual({
+            status: "refused",
+            orderId: a.orderId,
+            reason: "idempotency_conflict",
+        });
+        expect(await dev.order({ orderId: a.orderId, claim: a.claim!, minutes: 30 })).toEqual({
+            status: "refused",
+            orderId: a.orderId,
+            reason: "terms_mismatch",
+        });
+        dev.pay(a.orderId);
+        const paid = await dev.order({ orderId: a.orderId, claim: a.claim!, minutes: 60 });
+        expect(tokenClaims((paid as { orderToken: string }).orderToken).minutes).toBe(60);
     });
 
     it("answers an unpaid order with its pay link and no claim, until 15 minutes pass", async () => {

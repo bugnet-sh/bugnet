@@ -140,6 +140,8 @@ export interface OrderTerms {
     allowanceMicros?: number;
     // 0 or sessionFeeMicros
     feeMicros?: number;
+    // Start orders only, the paid window when it is longer than the package's own minutes
+    minutes?: number;
     x402?: X402Setup;
 }
 
@@ -213,6 +215,7 @@ export const refusalReasons = [
     "description_too_long",
     "allowance_ceiling",
     "allowance_pool_full",
+    "minutes_not_enabled",
 ] as const;
 
 export type RefusalReason = (typeof refusalReasons)[number];

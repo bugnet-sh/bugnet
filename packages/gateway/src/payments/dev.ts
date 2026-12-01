@@ -441,6 +441,14 @@ type SettledAllowance = Pick<PaidAllowanceOrder, "allowanceMicros" | "firstUse" 
 const carriesAllowance = (t: Partial<OrderTerms>): boolean =>
     t.kind === "allowance" || (t.kind === "start" && (t.allowanceMicros ?? 0) > 0);
 
+// Payments takes minutes only on a start order, a whole number from 10 to 1440
+function windowOk(req: OrderRequest): boolean {
+    const m = req.minutes;
+    if (m === undefined) return true;
+    const start = req.kind === "start" || (req.kind === undefined && req.orderId !== undefined);
+    return start && Number.isInteger(m) && m >= 10 && m <= 1440;
+}
+
 function newOrderId(): string {
     let id = "ord_";
     for (const byte of randomBytes(26)) id += idAlphabet[byte & 31];
@@ -506,6 +514,7 @@ export class DevPayments implements Payments {
                 ? { allowance_micros: o.allowanceMicros }
                 : {}),
             ...(kind === "start" && (o.feeMicros ?? 0) > 0 ? { fee_micros: o.feeMicros } : {}),
+            ...(kind === "start" && o.minutes !== undefined ? { minutes: o.minutes } : {}),
             expires_at: new Date(this.now() + this.ttlMs).toISOString(),
             ...(o.handleSha256 ? { handle_sha256: o.handleSha256 } : {}),
         });
@@ -571,6 +580,7 @@ export class DevPayments implements Payments {
                 ? { allowanceMicros: terms.allowanceMicros }
                 : {}),
             ...(terms.feeMicros !== undefined ? { feeMicros: terms.feeMicros } : {}),
+            ...(terms.minutes !== undefined ? { minutes: terms.minutes } : {}),
             ...(terms.x402 !== undefined ? { x402: terms.x402 } : {}),
             claim: null,
             state: "paid",
@@ -589,8 +599,9 @@ export class DevPayments implements Payments {
     async order(req: OrderRequest): Promise<OrderResult> {
         const set = this.x402.takeOrderRefusal();
         if (set) return set;
-        if ((req.description?.length ?? 0) > 200)
+        if ((req.description?.length ?? 0) > 200 || !windowOk(req)) {
             return { status: "refused", reason: "bad_request" };
+        }
         return this.requiresPayment ? this.requireOrder(req) : this.settleAtOnce(req);
     }
 
@@ -691,6 +702,7 @@ export class DevPayments implements Payments {
             (req.allowanceMicros !== undefined &&
                 req.allowanceMicros !== (stored.allowanceMicros ?? 0)) ||
             (req.feeMicros !== undefined && req.feeMicros !== (stored.feeMicros ?? 0)) ||
+            (req.minutes !== undefined && req.minutes !== stored.minutes) ||
             (req.x402 !== undefined && canonicalSetup(req.x402) !== canonicalSetup(stored.x402));
         if (differs) return this.refuse(stored, replay ? "idempotency_conflict" : "terms_mismatch");
 

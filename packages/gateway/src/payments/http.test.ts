@@ -84,6 +84,14 @@ describe("HttpPayments.order", () => {
         ]);
     });
 
+    it("sends a window's minutes only when the request sets them", async () => {
+        const { client, seen } = await payments({ status: 200, body: { status: "refused" } });
+        await client.order({ ...req, minutes: 60 }, sig());
+        await client.order(req, sig());
+        expect(seen.map((s) => s.body)).toEqual([{ ...req, minutes: 60 }, req]);
+        expect(Object.keys(seen[1]?.body as object)).not.toContain("minutes");
+    });
+
     it.each([
         {
             status: "payment_required",

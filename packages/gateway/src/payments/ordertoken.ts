@@ -9,6 +9,8 @@ export interface OrderClaims {
     allowance_micros?: number;
     // Start tokens only, so the router leaves the x402 session fee out of package revenue
     fee_micros?: number;
+    // Start tokens only, the paid window, absent for the package's own minutes
+    minutes?: number;
     expires_at: string;
     handle_sha256?: string;
 }
