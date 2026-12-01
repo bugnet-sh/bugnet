@@ -298,10 +298,12 @@ async function orderLife(
     orderId: string,
     allowance: boolean,
     now: number,
+    ctx: ServerContext,
 ): Promise<number | undefined> {
     const given = typeof sc?.expiresAt === "string" ? Date.parse(sc.expiresAt) : NaN;
     if (Number.isFinite(given)) return given - now;
-    const read = await pay.read?.(orderId, AbortSignal.timeout(10_000)).catch(() => null);
+    const signal = AbortSignal.any([ctx.mcpReq.signal, AbortSignal.timeout(10_000)]);
+    const read = await pay.read?.(orderId, signal).catch(() => null);
     if (read?.expiresAt !== undefined) return read.expiresAt - (read.now ?? now);
     return allowance ? allowanceLifeMs : undefined;
 }
@@ -799,24 +801,56 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         // The user may already be paying at the link, so the wallet never pays the order too
         if (orders.linkOpened(paid.orderId)) return linkPath(paid, { kind: "linked" });
         const payStep: PaymentStep = allowance ? { ...paid, allowance: true } : paid;
-        // A person must answer within the order's life and still leave time to pay at its link
-        let payWait: number | undefined;
-        if (pay.payer.asksPerson?.(payStep) ?? true) {
-            const sc = (result as CallToolResult).structuredContent as Record<string, unknown>;
-            const life = await orderLife(pay, sc, paid.orderId, allowance, deps.now());
-            if (life !== undefined) {
-                payWait = Math.min(payTimeoutMs, life - linkRoomMs);
-                if (payWait < minPayWaitMs) return linkPath(paid, { kind: "short" });
-            }
-        }
         const auto = deps.autopay;
-        if (auto) {
-            const gate = await auto.gate(name as PaidTool, args, result as CallToolResult, paid);
-            if (gate.kind === "cap") return capPath(paid, gate.lines);
-            if (gate.kind === "refused") {
-                const outcome = { kind: "unavailable" as const, reason: gate.reason };
-                return linkPath(paid, { kind: "outcome", outcome });
+        // Held before the first await, so a same-terms retry waits on this call and opens no order
+        let ready = () => {};
+        const hold = new Promise<void>((resolve) => {
+            ready = resolve;
+        });
+        orders.markPaying(paid.orderId, hold);
+        // Each exit before pay holds the order as the link path does, a waiter waits on its prompt
+        const unpaid = <T>(exit: () => T): T => {
+            orders.markPaid(paid.orderId, "unknown");
+            const r = exit();
+            const next = orders.flight(paid.orderId);
+            if (next !== undefined && next !== hold) void next.then(ready, ready);
+            else ready();
+            return r;
+        };
+        let payWait: number | undefined;
+        try {
+            // A person must answer within the order's life and still leave time to pay at its link
+            if (pay.payer.asksPerson?.(payStep) ?? true) {
+                const sc = (result as CallToolResult).structuredContent as Record<string, unknown>;
+                const life = await orderLife(pay, sc, paid.orderId, allowance, deps.now(), ctx);
+                ctx.mcpReq.signal.throwIfAborted();
+                if (life !== undefined) {
+                    payWait = Math.min(payTimeoutMs, life - linkRoomMs);
+                    if (payWait < minPayWaitMs) {
+                        return unpaid(() => linkPath(paid, { kind: "short" }));
+                    }
+                }
             }
+            if (auto) {
+                const gate = await auto.gate(
+                    name as PaidTool,
+                    args,
+                    result as CallToolResult,
+                    paid,
+                );
+                if (gate.kind === "cap") return unpaid(() => capPath(paid, gate.lines));
+                if (gate.kind === "refused") {
+                    const outcome = { kind: "unavailable" as const, reason: gate.reason };
+                    return unpaid(() => linkPath(paid, { kind: "outcome", outcome }));
+                }
+            }
+            ctx.mcpReq.signal.throwIfAborted();
+        } catch (e) {
+            // A cancel or failure before pay frees the order unpaid, as if the call never ran
+            await auto?.settle(paid.orderId, { kind: "unavailable", reason: "start" });
+            orders.forget(paid.orderId);
+            ready();
+            throw e;
         }
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
@@ -837,6 +871,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 return o;
             });
         orders.markPaying(paid.orderId, flight);
+        void flight.then(ready);
         return afterPay(await flight);
 
         async function afterPay(outcome: PayOutcome): Promise<RemoteResult> {

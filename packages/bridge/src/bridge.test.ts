@@ -3271,3 +3271,145 @@ describe("settling past an order's deadline", () => {
         expect(text).toBe((settlingRefusal.content[0] as { text: string }).text);
     });
 });
+
+describe("the order's status read before pay", () => {
+    it("holds the order while its page is read, so a same-terms retry waits and opens none", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments, { delayMs: 50 });
+        let release = () => {};
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        const pay = devPay(gw.payments, payer, {
+            read: async () => {
+                reading();
+                await blocked;
+                return { state: "unpaid", expiresAt: Date.now() + 15 * 60_000, now: Date.now() };
+            },
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay } });
+        const args = startArgs(await quoteId(b.client));
+        const first = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await read;
+        const second = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await new Promise((r) => setTimeout(r, 50));
+        release();
+        await Promise.all([first, second]);
+        expect(payer.calls).toHaveLength(1);
+        expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
+    });
+
+    it("lets a retry that waited on the read wait on the prompt the short exit opened", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments);
+        let release = () => {};
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        const pay = devPay(gw.payments, payer, {
+            read: async () => {
+                reading();
+                await blocked;
+                return { state: "unpaid", expiresAt: Date.now() + 2 * 60_000, now: Date.now() };
+            },
+            status: queued(gw.payments, ["unpaid", "unpaid", "paid"]),
+            sleep: () => new Promise((r) => setTimeout(r, 20)),
+        });
+        const b = await bridge({
+            gateway: gw.url,
+            ...promptClients[1][1],
+            elicitUrl: () => ({ action: "accept" }),
+            deps: { payLinkDialog: false, pay },
+        });
+        const args = startArgs(await quoteId(b.client));
+        const first = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await read;
+        const second = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await new Promise((r) => setTimeout(r, 50));
+        release();
+        const [one, two] = await Promise.all([first, second]);
+        expect((one.structuredContent as { handle: string }).handle).toBe(testHandle);
+        expect((two.structuredContent as { handle: string }).handle).toBe(testHandle);
+        expect(b.prompts).toHaveLength(1);
+        expect(payer.calls).toEqual([]);
+    });
+
+    it("never runs pay for a call the client cancelled while the page was read", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments);
+        let release = () => {};
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        const pay = devPay(gw.payments, payer, {
+            read: async () => {
+                reading();
+                await blocked;
+                return { state: "unpaid", expiresAt: Date.now() + 15 * 60_000, now: Date.now() };
+            },
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay } });
+        const cancel = new AbortController();
+        const call = b.client.callTool(
+            { name: "bugnet_start", arguments: startArgs(await quoteId(b.client)) },
+            { signal: cancel.signal },
+        );
+        await read;
+        cancel.abort();
+        await expect(call).rejects.toThrow();
+        release();
+        await new Promise((r) => setTimeout(r, 50));
+        expect(payer.calls).toEqual([]);
+    });
+
+    it("ends the page read at the client's cancel, so a retry need not wait for it", async () => {
+        const gw = await gateway(requirePayments());
+        const payer = payingPayer(gw.payments);
+        let reads = 0;
+        let reading = () => {};
+        const read = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        const pay = devPay(gw.payments, payer, {
+            read: async (_id: string, signal: AbortSignal) => {
+                reads += 1;
+                if (reads === 1) {
+                    reading();
+                    await new Promise((_, reject) => {
+                        signal.addEventListener("abort", () => reject(signal.reason), {
+                            once: true,
+                        });
+                    });
+                }
+                return { state: "unpaid", expiresAt: Date.now() + 15 * 60_000, now: Date.now() };
+            },
+        });
+        const b = await bridge({ gateway: gw.url, deps: { pay } });
+        const args = startArgs(await quoteId(b.client));
+        const cancel = new AbortController();
+        const call = b.client.callTool(
+            { name: "bugnet_start", arguments: args },
+            { signal: cancel.signal },
+        );
+        await read;
+        cancel.abort();
+        await expect(call).rejects.toThrow();
+        const started = Date.now();
+        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect(again.isError).not.toBe(true);
+        expect(Date.now() - started).toBeLessThan(5_000);
+        expect(payer.calls).toHaveLength(1);
+    });
+});
