@@ -722,6 +722,7 @@ describe("DevPayments order life and payment steps", () => {
                 status: "payment_required",
                 kind: "allowance",
                 allowanceMicros: 1_000_000,
+                expiresAt: new Date(testNow + devAllowanceTtlMs).toISOString(),
             }),
         );
         const s = await d.order({
@@ -730,7 +731,13 @@ describe("DevPayments order life and payment steps", () => {
             amountMicros: 50_000,
             description: "d",
         });
-        expect(s).toEqual(expect.objectContaining({ kind: "start", allowanceMicros: 0 }));
+        expect(s).toEqual(
+            expect.objectContaining({
+                kind: "start",
+                allowanceMicros: 0,
+                expiresAt: new Date(testNow + devUnpaidTtlMs).toISOString(),
+            }),
+        );
     });
 
     it("gives an order that carries an allowance Payments' 5-minute life", async () => {

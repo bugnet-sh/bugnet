@@ -89,6 +89,10 @@ describe("HttpPayments.order", () => {
             status: "payment_required",
             orderId: "ord_1",
             claim: "C".repeat(43),
+            kind: "allowance",
+            allowanceMicros: 1_000_000,
+            // Payments from feat/order-minutes names when the order stops being payable
+            expiresAt: "2026-11-05T12:05:00.000Z",
             payUrl: "https://pay.bugnet.sh/o/ord_1",
             paymentRequired: { x402Version: 2, accepts: [] },
         },

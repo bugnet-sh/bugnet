@@ -638,6 +638,7 @@ export class DevPayments implements Payments {
             ...(withClaim && o.claim ? { claim: o.claim } : {}),
             kind: o.kind,
             allowanceMicros: o.allowanceMicros ?? 0,
+            expiresAt: new Date(this.expiresAt(o)).toISOString(),
             payUrl,
             paymentRequired: {
                 x402Version: 2,
