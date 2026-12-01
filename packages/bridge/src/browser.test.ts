@@ -88,7 +88,19 @@ describe("a desktop login session", () => {
     });
 
     it("fails closed on any other answer", () => {
-        expect(aquaSession(answer({ stdout: "Background\n" }))).toBe(false);
+        // Only Aqua turns auto on, so no other session name may ever count as a desktop
+        for (const stdout of [
+            "Background\n",
+            "StandardIO\n",
+            "LoginWindow\n",
+            "System\n",
+            "",
+            "\n",
+            "aqua\n",
+            "Aqua Background\n",
+        ]) {
+            expect(aquaSession(answer({ stdout })), JSON.stringify(stdout)).toBe(false);
+        }
         expect(aquaSession(answer({ stdout: "Aqua\n", status: 1 }))).toBe(false);
         expect(
             aquaSession(answer({ stdout: "", status: null, error: new Error("ETIMEDOUT") })),

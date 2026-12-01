@@ -193,8 +193,8 @@ link then) or closed it. It opens a link only after pay has finished with the or
 link on `pay_origin` at the order's own path, run without a shell.
 
 `"auto"`, the default, is on only at a Mac desktop: macOS, neither `SSH_CONNECTION` nor `SSH_TTY`
-set, `CI` unset, and a desktop login session (`/bin/launchctl managername` answers `Aqua`; over SSH
-it answers `Background`). Many clients start the bridge with only a few environment variables, so
+set, `CI` unset, and a desktop login session: `/bin/launchctl managername` must answer `Aqua`, and
+any answer other than Aqua keeps auto off. Many clients start the bridge with only a few environment variables, so
 the SSH and CI variables may not reach it, and the desktop check is what still keeps a page from
 opening on a screen you are not at. `true` turns it on anywhere `open` or `xdg-open` exists.
 `pay_open_browser = false` is the reliable way to turn it off.
