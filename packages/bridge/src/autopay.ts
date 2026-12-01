@@ -116,36 +116,29 @@ const ceilings: Record<CapName, number> = {
     daily_usd: dailyCeilingUsd,
 };
 
-const ownMinutes = /-(\d{1,4})m(?:-more)?$/;
+// Paid time comes in 10-minute blocks, and a package id's own number may name something else
+const block = 10;
 
-// A package's own minutes, read from its id such as small-10m or small-10m-more
-export function packageMinutes(packageId: unknown): number | null {
-    if (typeof packageId !== "string") return null;
-    const n = Number(ownMinutes.exec(packageId)?.[1] ?? 0);
-    return n > 0 ? n : null;
-}
-
-// The paid minutes an order buys, the most any source names, or null when none can tell
+// The paid minutes an order buys, the most the gateway or the call names, or null when unreadable
 export function orderMinutes(
     tool: string,
     args: Record<string, unknown>,
     result: CallToolResult,
+    listed?: number,
 ): number | null {
     if (tool === "bugnet_x402_budget") return 0;
-    const own = packageMinutes(args.packageId);
-    const known: number[] = own === null ? [] : [own];
     const echoed = (result.structuredContent as { minutes?: unknown } | undefined)?.minutes;
+    const known = [block];
     if (typeof echoed === "number" && Number.isSafeInteger(echoed) && echoed > 0) {
         known.push(echoed);
     }
+    if (tool === "bugnet_extend" && listed !== undefined) known.push(listed);
     if (tool === "bugnet_start" && args.minutes !== undefined) {
         const asked = args.minutes;
         if (typeof asked !== "number" || !Number.isSafeInteger(asked) || asked <= 0) return null;
-        // The gateway rounds a window up to whole packages
-        const block = own ?? 10;
         known.push(Math.ceil(asked / block) * block);
     }
-    return known.length > 0 ? Math.max(...known) : null;
+    return Math.max(...known);
 }
 
 // Only refusals that come before anything is signed, or before Payments broadcasts, moved nothing
@@ -405,15 +398,17 @@ export class Autopay {
         if (handle !== null && (await this.isUntied(handle))) {
             return { kind: "refused", reason: "autopay_ledger" };
         }
-        const minutes = orderMinutes(tool, args, result);
-        if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
         // Time paid by hand never reached the ledger, so the sandbox's own paid time counts too
         let floor = 0;
+        let listed: number | undefined;
         if (tool === "bugnet_extend" && handle !== null) {
             const paid = await this.paidTime(handle);
             if (paid === null) return { kind: "refused", reason: "autopay_status" };
-            floor = paid;
+            floor = paid.minutes;
+            listed = paid.list.find((e) => e.packageId === args.packageId)?.minutes;
         }
+        const minutes = orderMinutes(tool, args, result, listed);
+        if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
         const task = handle === null ? orderTask(step.orderId) : handleTask(handle);
         const ask = { micros: step.amountMicros, minutes };
         const r = await this.reserve(task, step.orderId, ask, floor);
@@ -568,13 +563,14 @@ export class Autopay {
     }
 
     // Used and left, from one free status call, or null when it cannot be read
-    private async paidTime(handle: string): Promise<number | null> {
+    private async paidTime(handle: string): Promise<{ minutes: number; list: Extension[] } | null> {
         const r = await this.call("bugnet_status", { handle }, paidTimeTimeoutMs).catch(() => null);
         const s = r?.isError ? undefined : (r?.structuredContent as StatusView | undefined);
         const deadline = typeof s?.deadline === "string" ? Date.parse(s.deadline) : NaN;
         if (!s || !Number.isFinite(deadline)) return null;
         this.deadlines.set(handle, deadline);
-        return paidMinutes(s, deadline, this.deps.now());
+        const list = (Array.isArray(s.extensions) ? s.extensions : []).filter(isExtension);
+        return { minutes: paidMinutes(s, deadline, this.deps.now()), list };
     }
 
     // The sandbox's deadline as last seen, or as a free status call reads it now

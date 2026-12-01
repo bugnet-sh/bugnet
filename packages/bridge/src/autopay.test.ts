@@ -9,7 +9,6 @@ import {
     Autopay,
     extendLeadMs,
     orderMinutes,
-    packageMinutes,
     withNotes,
     type AutopaySettings,
     type Timers,
@@ -1199,37 +1198,38 @@ describe("auto-extend", () => {
 describe("the minutes an order buys", () => {
     const result = (sc: Record<string, unknown> = {}) => ok(sc);
 
-    it("reads the package's own minutes from its id", () => {
-        expect(packageMinutes("small-10m")).toBe(10);
-        expect(packageMinutes("gpu-h100-10m-more")).toBe(10);
-        expect(packageMinutes("custom")).toBeNull();
-        expect(packageMinutes(7)).toBeNull();
+    it("counts a start in 10-minute blocks, never from the package id", () => {
+        const start = (args: Record<string, unknown>, sc: Record<string, unknown> = {}) =>
+            orderMinutes("bugnet_start", { packageId: "dev-edge-64m", ...args }, result(sc));
+        expect(start({})).toBe(10);
+        expect(start({ minutes: 10 })).toBe(10);
+        expect(start({ minutes: 25 })).toBe(30);
+        expect(start({ minutes: 64 })).toBe(70);
+        // The window the gateway names wins when it is longer
+        expect(start({ minutes: 25 }, { minutes: 60 })).toBe(60);
+        expect(start({}, { minutes: 30 })).toBe(30);
     });
 
-    it("takes the most any source names, rounded up to whole packages", () => {
-        expect(orderMinutes("bugnet_start", { packageId: "small-10m" }, result())).toBe(10);
+    it("counts an extension as status lists it, and an allowance as no time", () => {
+        expect(orderMinutes("bugnet_extend", { packageId: "dev-edge-64m-more" }, result())).toBe(
+            10,
+        );
+        expect(orderMinutes("bugnet_extend", { packageId: "x-more" }, result(), 20)).toBe(20);
         expect(
-            orderMinutes("bugnet_start", { packageId: "small-10m", minutes: 25 }, result()),
+            orderMinutes("bugnet_extend", { packageId: "x-more" }, result({ minutes: 30 }), 20),
         ).toBe(30);
-        expect(
-            orderMinutes(
-                "bugnet_start",
-                { packageId: "small-10m", minutes: 25 },
-                result({ minutes: 60 }),
-            ),
-        ).toBe(60);
-        expect(orderMinutes("bugnet_extend", { packageId: "small-10m-more" }, result())).toBe(10);
         expect(orderMinutes("bugnet_x402_budget", { handle }, result())).toBe(0);
     });
 
-    it("answers null, so autopay pays nothing, when no source can tell", () => {
-        expect(orderMinutes("bugnet_start", { packageId: "custom" }, result())).toBeNull();
-        expect(orderMinutes("bugnet_extend", { packageId: "custom" }, result())).toBeNull();
+    it("answers null, so autopay pays nothing, for minutes it cannot read", () => {
         expect(
             orderMinutes("bugnet_start", { packageId: "small-10m", minutes: "60" }, result()),
         ).toBeNull();
         expect(
             orderMinutes("bugnet_start", { packageId: "small-10m", minutes: 0 }, result()),
+        ).toBeNull();
+        expect(
+            orderMinutes("bugnet_start", { packageId: "small-10m", minutes: Infinity }, result()),
         ).toBeNull();
     });
 });
@@ -1941,7 +1941,12 @@ describe("the bridge under autopay", () => {
         const b = await bridgeWith(s);
         const r = await b.client.callTool({
             name: "bugnet_start",
-            arguments: { quoteId: "q", packageId: "custom", confirmPriceUsd: "0.05" },
+            arguments: {
+                quoteId: "q",
+                packageId: "small-10m",
+                minutes: "sixty",
+                confirmPriceUsd: "0.05",
+            },
         });
         expect(s.payer.calls).toEqual([]);
         expect(text(r)).toMatch(
