@@ -56,11 +56,12 @@ export function linkStateOrderId(state: unknown): string | null {
     return statePattern.exec(state)?.[2] ?? null;
 }
 
-export function payLinkRequest(step: PaymentStep, now: number): InputRequiredResult {
+export function payLinkRequest(step: PaymentStep, now: number, why?: string): InputRequiredResult {
     return inputRequired({
         inputRequests: {
             pay: inputRequired.elicitUrl({
                 message:
+                    (why ? `${why} ` : "") +
                     `Pay ${usdText(step.amountMicros)} USDC for Bugnet order ${step.orderId} ` +
                     "with a Solana wallet in your browser. The agent goes on once it is paid.",
                 url: step.payUrl,
@@ -107,8 +108,29 @@ export async function waitPaid(
     return "timeout";
 }
 
+// The line the agent shows the user, the price and the link together
+export function payLine(step: Pick<PaymentStep, "amountMicros" | "payUrl">): string {
+    return `Pay ${usdText(step.amountMicros)} USDC here: ${step.payUrl}`;
+}
+
+const buys: Record<PaymentStep["tool"], string> = {
+    bugnet_start: "to start your Bugnet sandbox",
+    bugnet_extend: "to add time to your Bugnet sandbox",
+    bugnet_x402_budget: "for your Bugnet sandbox's paid API calls",
+};
+
+// The text of the client's own pay prompt, after why this computer's wallet did not pay
+export function promptMessage(step: PaymentStep, why?: string): string {
+    const pay = `Pay ${usdText(step.amountMicros)} USDC ${buys[step.tool]}`;
+    return why ? `${why} ${pay}` : pay;
+}
+
 // The gateway's payment step for the order, worded as its own tool words it
-export function paymentStepResult(step: PaymentStep, quoteId?: string): CallToolResult {
+export function paymentStepResult(
+    step: PaymentStep,
+    quoteId?: string,
+    lead: readonly string[] = [],
+): CallToolResult {
     const id = step.orderId;
     const named = quoteId
         ? ` (orderId "${id}", claim "${step.claim}", quoteId "${quoteId}")`
@@ -117,18 +139,20 @@ export function paymentStepResult(step: PaymentStep, quoteId?: string): CallTool
           : ` (orderId "${id}", claim "${step.claim}")`;
     // The link leads, since a client shows the first line of a result even when the agent does not
     const guide = [
-        `Pay ${usdText(step.amountMicros)} USDC at ${step.payUrl}\n`,
+        ...lead.map((line) => `${line}\n`),
+        `${payLine(step)}\n`,
         `Payment required for order ${id}.`,
-        "Next: put this link in your reply to the user now, for paying in their browser with a " +
-            `Solana wallet holding USDC: ${step.payUrl}. Then, in the same turn and without ` +
-            `waiting for the user, call bugnet_redeem with orderId and claim${named}.`,
+        `Next: write the line "${payLine(step)}" in your reply to the user before your next ` +
+            "tool call, so they can pay in their browser with a Solana wallet holding USDC. " +
+            "Then, in the same turn and without waiting for the user, call bugnet_redeem with " +
+            `orderId and claim${named}.`,
         "It waits for the payment and goes on once it lands; if it answers that the order is " +
             "not paid yet, call it again, for up to 10 minutes.",
         `Calling ${step.tool} again without this orderId opens a new order the user would pay again.`,
         "The x402 maxTimeoutSeconds limits a wallet's signed payment, not the user's time to pay.",
     ]
         .join(" ")
-        .replace("\n ", "\n");
+        .replaceAll("\n ", "\n");
     return {
         isError: true,
         content: [{ type: "text", text: guide }],
@@ -153,7 +177,7 @@ export function lostLinkText(tool: string): string {
 // A first redeem that found the order unpaid gives the link back, for an agent that never showed it
 export function showLinkResult(step: PaymentStep): CallToolResult {
     const text =
-        `Pay ${usdText(step.amountMicros)} USDC at ${step.payUrl}\n` +
+        `${payLine(step)}\n` +
         `Order ${step.orderId} is not paid yet. Put this link in your reply to the user now if ` +
         "it is not there yet, then call bugnet_redeem again with the same arguments. It waits up " +
         "to 10 minutes and goes on as soon as the payment lands.";

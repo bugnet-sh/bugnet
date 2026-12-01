@@ -29,6 +29,7 @@ import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { stderrLog } from "./log.ts";
 import { SpendLedger } from "./spend.ts";
 import { linkState, lostLinkText, paymentStepResult } from "./linkpay.ts";
+import { notPaidLine } from "./notpaid.ts";
 import { afterPaymentText, spentOrderText, unpaidText, type PublicOrderState } from "./orders.ts";
 import { solanaMainnet, usdcMint, type PayOutcome, type PaymentStep } from "./pay.ts";
 import type { X402PaymentRequired } from "./payment.ts";
@@ -483,7 +484,7 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
         const r = await retry;
         expect(r.isError).toBe(true);
         const step = payer.calls[0]!.step;
-        expect((r.content as { text: string }[]).at(-1)!.text).toBe(unpaidText("timeout", step));
+        expect(r).toEqual(expect.objectContaining(paymentStepResult(step, args.quoteId)));
         expect(payer.calls).toHaveLength(1);
         expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
     });
@@ -638,10 +639,10 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
         const args = startArgs(await quoteId(b.client));
         await b.client.callTool({ name: "bugnet_start", arguments: args });
         const old = payer.calls[0]!.step;
-        // The hold reads unpaid, so a new order is made and paid
-        await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect(payer.calls).toHaveLength(2);
-        expect(payer.calls[1]!.step.orderId).not.toBe(old.orderId);
+        // The hold reads unpaid, so the next start gets the same order's link and no second pay
+        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect(again).toEqual(expect.objectContaining(paymentStepResult(old, args.quoteId)));
+        expect(payer.calls).toHaveLength(1);
         // The model calls again with the old order and claim, as the text told it to
         await b.client.callTool({
             name: "bugnet_start",
@@ -707,7 +708,10 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
                     claim: step.claim,
                 }),
             );
-            expect(pay.orders.heldFor(key)).toBeUndefined();
+            expect((r.content as { text: string }[])[0]!.text.split("\n")[0]).toBe(
+                notPaidLine({ kind: "outcome", outcome: { kind: "unknown" } }),
+            );
+            expect(pay.orders.heldFor(key)?.state).toBe("unknown");
         } else {
             expect(r.isError).toBe(true);
             expect((r.content as { text: string }[]).at(-1)!.text).toBe(unpaidText(answer, step));
@@ -886,12 +890,11 @@ describe.each(["legacy", "modern"] as const)("paying for x402 allowances, %s cli
 });
 
 describe("paying with pay, the gateway stand-in", () => {
-    it("never pays a link off the origin, off the order's path, naming another memo or above the price", async () => {
+    it("never pays or shows a link off the origin, off the order's path or naming another memo", async () => {
         for (const over of [
             { payUrl: `https://pay.evil.example/o/${standInOrder}` },
             { payUrl: `${testPayOrigin}/o/ord_other` },
             { accepts: [{ amount: "50000", extra: { memo: "ord_other" } }] },
-            { accepts: [{ amount: "60000", extra: { memo: standInOrder } }] },
         ]) {
             const remote = fakeRemote(() => stepResult(over));
             const payer = payingPayer(testPayments());
@@ -928,8 +931,20 @@ describe("paying with pay, the gateway stand-in", () => {
         const first = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
         const second = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
         expect(payer.calls).toHaveLength(1);
-        expect(first.structuredContent).toEqual(stepResult().structuredContent);
-        expect(second).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        const blocked = { kind: "declined", reason: "payer_blocked" } as const;
+        expect(first).toEqual(
+            expect.objectContaining(
+                paymentStepResult(standInStep, "q", [
+                    notPaidLine({ kind: "outcome", outcome: blocked }),
+                ]),
+            ),
+        );
+        // The stand-in's page knows no such order, so the second start asks the gateway again
+        expect(second).toEqual(
+            expect.objectContaining(
+                paymentStepResult(standInStep, "q", [notPaidLine({ kind: "tried" })]),
+            ),
+        );
         expect(remote.calls).toHaveLength(2);
     });
 
@@ -1637,42 +1652,101 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
     });
 
-    it("forgets a payment_invalid refusal, so a retry after a top-up pays a new order", async () => {
-        const gw = await gateway(requirePayments());
-        const broke = payingPayer(gw.payments, {
+    it.each([
+        ["Touch ID cancelled or ignored", { kind: "unknown" }],
+        ["a short wallet", { kind: "declined", reason: "payment_invalid" }],
+        ["a transient refusal", { kind: "declined", reason: "payer_busy" }],
+        ["a lasting refusal", { kind: "declined", reason: "payer_blocked" }],
+        ["pay that cannot start", { kind: "unavailable", reason: "start" }],
+    ] as const)(
+        "leads with why after %s, holds the order on its link and gives it to the next start",
+        async (_n, outcome) => {
+            const remote = fakeRemote(handled);
+            const payer = payingPayer(testPayments(), { outcome, pays: false });
+            const pay = devPay(testPayments(), payer, { status: async () => "unpaid" });
+            const b = await bridge({ remote, era, deps: { pay } });
+            const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            const why = notPaidLine({ kind: "outcome", outcome });
+            expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q", [why])));
+            expect((r.content as { text: string }[])[0]!.text.split("\n").slice(0, 2)).toEqual([
+                why,
+                `Pay $0.05 USDC here: ${standInStep.payUrl}`,
+            ]);
+            expect(pay.orders.heldFor(key)).toMatchObject({
+                orderId: standInOrder,
+                state: "unknown",
+            });
+            const again = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            expect(again).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+            expect(payer.calls).toHaveLength(1);
+            expect(remote.calls).toHaveLength(1);
+        },
+    );
+
+    it("holds a failed pay's order on its link even when the client gave up first", async () => {
+        const remote = fakeRemote(handled);
+        let release = () => {};
+        const gate = new Promise<void>((r) => {
+            release = r;
+        });
+        const payer = payingPayer(testPayments(), {
+            gate,
             outcome: { kind: "declined", reason: "payment_invalid" },
             pays: false,
         });
-        const funded = payingPayer(gw.payments);
-        let current = broke;
-        const pay = devPay(gw.payments, { pay: (...a) => current.pay(...a) });
-        const b = await bridge({ gateway: gw.url, era, deps: { pay } });
-        const args = startArgs(await quoteId(b.client));
-        const first = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        const id = (first.structuredContent as { orderId: string }).orderId;
-        expect(pay.orders.heldFor(key)).toBeUndefined();
-        current = funded;
-        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect(again.isError).toBeFalsy();
-        expect(funded.calls).toHaveLength(1);
-        expect(funded.calls[0]!.step.orderId).not.toBe(id);
+        const pay = devPay(testPayments(), payer, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        const giveUp = new AbortController();
+        const first = b.client.callTool(
+            { name: "bugnet_start", arguments: standInArgs },
+            { signal: giveUp.signal },
+        );
+        await payer.started;
+        giveUp.abort();
+        await expect(first).rejects.toThrow();
+        release();
+        await vi.waitFor(() => expect(pay.orders.heldFor(key)?.state).toBe("unknown"));
+        const again = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(again).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        expect(payer.calls).toHaveLength(1);
+        expect(remote.calls).toHaveLength(1);
     });
 
-    it.each([
-        ["a transient pay refusal", { kind: "declined", reason: "payer_busy" }],
-        ["an unsure pay whose page reads unpaid", { kind: "unknown" }],
-    ] as const)("lets a fresh start open a new order after %s", async (_n, outcome) => {
-        const gw = await gateway(requirePayments());
-        const payer = payingPayer(gw.payments, { outcome, pays: false });
-        const pay = devPay(gw.payments, payer);
-        const b = await bridge({ gateway: gw.url, era, deps: { pay } });
-        const args = startArgs(await quoteId(b.client));
-        const first = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        const id = (first.structuredContent as { orderId: string }).orderId;
-        expect(pay.orders.heldFor(key)).toBeUndefined();
-        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
-        expect((again.structuredContent as { orderId: string }).orderId).not.toBe(id);
-        expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(2);
+    it("sends an order above the confirmed price to its held link, never to pay", async () => {
+        const dear = {
+            accepts: [
+                {
+                    scheme: "exact",
+                    network: solanaMainnet,
+                    asset: usdcMint,
+                    amount: "60000",
+                    payTo: "P",
+                    extra: { memo: standInOrder },
+                },
+            ],
+        };
+        const remote = fakeRemote(() => stepResult(dear));
+        const payer = payingPayer(testPayments());
+        const pay = devPay(testPayments(), payer, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        const why = notPaidLine({
+            kind: "check",
+            check: "price",
+            askedMicros: 60_000,
+            confirmedMicros: 50_000,
+        });
+        expect(why).toBe(
+            "The wallet on this computer did not pay: the order asks $0.06 USDC, more than the " +
+                "confirmed $0.05.",
+        );
+        expect(r).toEqual(
+            expect.objectContaining(
+                paymentStepResult({ ...standInStep, amountMicros: 60_000 }, "q", [why]),
+            ),
+        );
+        expect(payer.calls).toEqual([]);
+        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
     });
 
     it("holds an order whose page reads review straight after an unsure pay", async () => {
@@ -1855,7 +1929,7 @@ describe.each(["legacy", "modern"] as const)("redeeming a link order, %s client"
         const redeem = { orderId: standInOrder, claim: standInClaim, quoteId: "q" };
         const first = await b.client.callTool({ name: "bugnet_redeem", arguments: redeem });
         const text = (first.content as { text: string }[])[0]!.text;
-        expect(text.split("\n")[0]).toMatch(/^Pay \$\S+ USDC at \S+\/o\/\S+$/);
+        expect(text.split("\n")[0]).toMatch(/^Pay \$\S+ USDC here: \S+\/o\/\S+$/);
         expect(remote.calls).toHaveLength(1);
         const firstReads = reads;
         expect(firstReads).toBeLessThanOrEqual(9);

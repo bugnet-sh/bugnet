@@ -31,6 +31,7 @@ import {
     type LinkOutcome,
 } from "./linkpay.ts";
 import type { Log } from "./log.ts";
+import { notPaidLine, type NotPaid } from "./notpaid.ts";
 import {
     orderKey,
     spentRefusals,
@@ -170,13 +171,8 @@ function withoutEnvelope(result: RemoteResult): RemoteResult {
     return rest as RemoteResult;
 }
 
-const lastingRefusals: ReadonlySet<string> = new Set([
-    "payer_blocked",
-    "payer_invalid",
-    "payment_malformed",
-    "payment_replayed",
-    "payment_order_mismatch",
-]);
+// A link that fails these may not be the order's own page, so it is never shown or opened
+const linkChecks: ReadonlySet<string> = new Set(["origin", "path", "memo"]);
 
 const waitingInPay = "waiting for the payment to be approved in pay";
 
@@ -263,16 +259,18 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
     // Without the dialog the agent shows the link and bugnet_redeem waits for the payment itself
     const linkDialog = (ctx: ServerContext): boolean =>
         deps.payLinkDialog === true && canElicitUrl(clientCapabilities(ctx));
-    const linkPath = (
+    // The order this computer's wallet did not pay stays held on its link, for the user to pay there
+    const linkPath = async (
         step: PaymentStep,
         quoteId: string | undefined,
         ctx: ServerContext,
         orders: PaidOrders,
-    ): RemoteResult => {
+        why?: NotPaid,
+    ): Promise<RemoteResult> => {
         orders.holdLink(step.orderId);
-        return linkDialog(ctx)
-            ? payLinkRequest(step, deps.now())
-            : paymentStepResult(step, quoteId);
+        const line = why === undefined ? undefined : notPaidLine(why);
+        if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
+        return paymentStepResult(step, quoteId, line === undefined ? [] : [line]);
     };
     // Orders whose payment step this bridge passed on, the only ones a start may name as its own
     const relayed = new Set<string>();
@@ -432,10 +430,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const key = orderKey(name, args);
         const { redeemOrder, waitAndRedeem } = redeemers(req, ctx, params, pay, progress);
         // The same order's link again, since the user can still pay it in their browser
-        const sameLink = (held: PaymentStep): RemoteResult =>
-            linkDialog(ctx)
-                ? payLinkRequest(held, deps.now())
-                : paymentStepResult(held, quoteIdOf(args));
+        const sameLink = (held: PaymentStep): Promise<RemoteResult> =>
+            linkPath(held, quoteIdOf(args), ctx, orders);
         const linkReturn = ctx.mcpReq.requestState();
         if (isLinkState(linkReturn)) {
             const link = readLinkState(linkReturn, name, deps.now());
@@ -484,8 +480,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 // A payment under manual review may still land, so no new order is opened
                 else if (state === "review") return toolError(unpaidText("closed", holding));
                 else if (waited) {
-                    // The pay may still settle, so the hold stays and nothing is created
-                    if (state === "unpaid") return toolError(unpaidText("timeout", holding));
+                    // The pay ended unpaid, so its order's link is the way to pay it
+                    if (state === "unpaid") return sameLink(holding);
                     orders.forget(holding.orderId);
                     if (state === "expired") return toolError(unpaidText("expired", holding));
                     if (state === null) return toolError(unpaidText("unknown_order", holding));
@@ -528,9 +524,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         );
         if (why !== null) {
             deps.log.warn("pay link refused", { orderId: paid.orderId, why });
-            return result;
+            if (linkChecks.has(why)) return result;
+            return linkPath(paid, quoteIdOf(args), ctx, orders, {
+                kind: "check",
+                check: why,
+                askedMicros: paid.amountMicros,
+                confirmedMicros: confirmed,
+            });
         }
-        if (orders.tried(paid.orderId)) return linkPath(paid, quoteIdOf(args), ctx, orders);
+        if (orders.tried(paid.orderId)) {
+            return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "tried" });
+        }
         if (!pay.payer) return linkPath(paid, quoteIdOf(args), ctx, orders);
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
@@ -549,26 +553,23 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         orders.markPaying(paid.orderId, flight);
         return afterPay(await flight);
 
+        // Every unpaid outcome keeps the order held on its link, even once the client is gone
         function record(outcome: PayOutcome): void {
             if (outcome.kind === "paid") orders.markPaid(paid.orderId, "paid");
-            else if (outcome.kind === "unknown" || spent(outcome)) {
+            else {
                 orders.markPaid(paid.orderId, "unknown");
-            } else orders.forget(paid.orderId);
+                if (!spent(outcome)) orders.markLink(paid.orderId);
+            }
         }
 
         function spent(outcome: PayOutcome): boolean {
             return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
         }
 
-        function afterPay(outcome: PayOutcome): Promise<RemoteResult> | RemoteResult {
+        function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
             if (outcome.kind === "paid") return redeem();
-            if (outcome.kind === "unknown" || spent(outcome)) return reread();
-            if (outcome.kind === "declined") {
-                // A refusal that never clears leaves the link as the way to pay this order
-                if (lastingRefusals.has(outcome.reason)) orders.holdLink(paid.orderId);
-                return result;
-            }
-            return linkPath(paid, quoteIdOf(args), ctx, orders);
+            if (outcome.kind === "unknown" || spent(outcome)) return reread(outcome);
+            return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "outcome", outcome });
         }
 
         function redeem(): Promise<RemoteResult> {
@@ -576,13 +577,14 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         }
 
         // Pay may have paid, so the order's own page says whether it did
-        async function reread(): Promise<RemoteResult> {
+        async function reread(
+            outcome: Exclude<PayOutcome, { kind: "paid" }>,
+        ): Promise<RemoteResult> {
             const state = await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?");
             if (state === "paid") return redeem();
+            // The order stays tried, so pay is never started for it again
             if (state === "unpaid") {
-                // The order stays tried, so pay is never started for it again
-                orders.forget(paid.orderId);
-                return result;
+                return linkPath(paid, quoteIdOf(args), ctx, orders, { kind: "outcome", outcome });
             }
             if (state === "settling") return waitAndRedeem(paid, false);
             if (state === "review") {

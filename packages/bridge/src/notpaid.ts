@@ -1,0 +1,62 @@
+// The one line that tells the agent and the user why this computer's wallet left an order unpaid
+import { usdText, type PayOutcome } from "./pay.ts";
+
+export type NotPaid =
+    | { kind: "outcome"; outcome: Exclude<PayOutcome, { kind: "paid" }> }
+    // One of the bridge's own checks on the payment step, the link's origin, path and memo aside
+    | { kind: "check"; check: string; askedMicros: number; confirmedMicros: number | null }
+    | { kind: "tried" };
+
+// A refusal travels from Payments through pay, so only a plain code reaches the agent
+function code(reason: string): string {
+    return /^[a-z0-9_]{1,64}$/.test(reason) ? reason : "unknown";
+}
+
+function outcomeCause(outcome: NotPaid & { kind: "outcome" }): string {
+    const o = outcome.outcome;
+    if (o.kind === "unknown") {
+        return "Touch ID was cancelled or not answered, or the wallet gave no answer";
+    }
+    const reason = code(o.reason);
+    if (reason === "key_payment_cap") return `the price is above max_payment_usd (${reason})`;
+    if (reason === "key_daily_cap") return `it would pass today's daily_usd (${reason})`;
+    if (reason.startsWith("key_")) return `the wallet key could not pay it (${reason})`;
+    if (o.kind === "unavailable") {
+        if (reason === "start") return "pay could not be started";
+        if (reason === "no_curl") return "this pay has no curl tool";
+        return `the wallet could not pay it (${reason})`;
+    }
+    if (reason === "payment_invalid") {
+        return (
+            `Payments refused the payment as invalid (${reason}), most often because the ` +
+            "wallet holds too little USDC"
+        );
+    }
+    return `Payments refused the payment (${reason})`;
+}
+
+function checkCause(why: NotPaid & { kind: "check" }): string {
+    switch (why.check) {
+        case "price":
+            return why.confirmedMicros === null
+                ? "the call named no confirmed price"
+                : `the order asks ${usdText(why.askedMicros)} USDC, more than the confirmed ` +
+                      usdText(why.confirmedMicros);
+        case "pay_to":
+            return "the order pays a wallet that ~/.config/bugnet/mcp.toml does not pin";
+        case "network":
+            return "the order is not for USDC on Solana mainnet";
+        default:
+            return `the order failed the bridge's ${code(why.check)} check`;
+    }
+}
+
+export function notPaidLine(why: NotPaid): string {
+    const cause =
+        why.kind === "outcome"
+            ? outcomeCause(why)
+            : why.kind === "check"
+              ? checkCause(why)
+              : "it already tried this order, and never tries one twice";
+    return `The wallet on this computer did not pay: ${cause}.`;
+}
