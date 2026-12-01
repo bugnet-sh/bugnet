@@ -75,6 +75,7 @@ import {
     secretFromEnvName,
     secretFromEnvTool,
 } from "./secrets/tool.ts";
+import { handlePattern } from "./tasks.ts";
 
 // The bundle inlines it at build time, so --version and clientInfo follow every release bump
 export const version: string = pkg.version;
@@ -113,8 +114,6 @@ export interface BridgeDeps {
 function toolError(text: string): CallToolResult {
     return { content: [{ type: "text", text }], isError: true };
 }
-
-const handlePattern = /^sbx_[a-z2-7]{26}$/;
 
 // Only a start's result names a sandbox the user paid for, a status call echoes any handle given
 function noteStarted(

@@ -23,7 +23,7 @@ import {
 import { paymentRequired } from "./payment.ts";
 import type { RemoteResult, RemoteTools } from "./remote.ts";
 import type { SpendLedger } from "./spend.ts";
-import { handleTask, orderTask, type TaskLedger, type TaskTotals } from "./tasks.ts";
+import { handleTask, isHandle, orderTask, type TaskLedger, type TaskTotals } from "./tasks.ts";
 
 export const extendLeadMs = 3 * 60_000;
 export const idleMs = 20 * 60_000;
@@ -84,12 +84,6 @@ export type Gate =
     { kind: "ok" } | { kind: "cap"; lines: string[] } | { kind: "refused"; reason: string };
 
 type Reserved = { kind: "ok" } | { kind: "cap"; hit: CapHit } | { kind: "refused"; reason: string };
-
-const handlePattern = /^sbx_[a-z2-7]{26}$/;
-
-function isHandle(v: unknown): v is string {
-    return typeof v === "string" && handlePattern.test(v);
-}
 
 // Whole dollars print as a setting reads, such as $5
 export function dollars(micros: number): string {

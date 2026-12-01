@@ -177,6 +177,23 @@ describe("the task ledger", () => {
         await expect(ledger.totals("../x")).rejects.toThrow("ledger_task");
     });
 
+    it("drops stale temp files from a live task, as the daily ledger does", async () => {
+        const now = Date.now();
+        const ledger = new TaskLedger({ dir: tasks, now: () => now });
+        const task = handleTask(handle);
+        await mkdir(join(tasks, task), { recursive: true, mode: 0o700 });
+        const old = join(tasks, task, `${hash("ord_old")}.1.tmp`);
+        const fresh = join(tasks, task, `${hash("ord_new")}.2.tmp`);
+        await writeFile(old, "x");
+        await writeFile(fresh, "x");
+        const then = new Date(now - 11 * 60_000);
+        await utimes(old, then, then);
+        await ledger.claim(task, "ord_a", { micros: 1, minutes: 0 }, caps);
+        expect((await readdir(join(tasks, task))).sort()).toEqual(
+            [hash("ord_a"), `${hash("ord_new")}.2.tmp`].sort(),
+        );
+    });
+
     it("drops tasks untouched for two days, once an hour", async () => {
         let now = Date.now();
         const ledger = new TaskLedger({ dir: tasks, now: () => now });

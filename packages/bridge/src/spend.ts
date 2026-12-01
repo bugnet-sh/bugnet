@@ -39,14 +39,15 @@ interface Entry {
 
 // The first character is never "_", "-" or "." so names like __proto__ and ../x are refused
 export const orderIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const fileName = /^[0-9a-f]{64}$/;
+// An entry's name, the sha256 of its order, so a temp file never counts
+export const entryName = /^[0-9a-f]{64}$/;
 const maxFileBytes = 4096;
 const dayName = /^\d{4}-\d{2}-\d{2}$/;
-const staleTempMs = 10 * 60_000;
+export const staleTempMs = 10 * 60_000;
 
 export const nameOf = (orderId: string) => createHash("sha256").update(orderId).digest("hex");
 
-function checkOrder(orderId: string): void {
+export function checkOrder(orderId: string): void {
     if (typeof orderId !== "string" || !orderIdPattern.test(orderId)) {
         throw new LedgerError("ledger_order");
     }
@@ -114,7 +115,10 @@ export async function syncFolder(folder: string): Promise<void> {
 }
 
 // Removes the entries of a folder that pick chooses, never following a symlink
-async function sweep(folder: string, pick: (name: string, st: Stats) => boolean): Promise<void> {
+export async function sweep(
+    folder: string,
+    pick: (name: string, st: Stats) => boolean,
+): Promise<void> {
     if (!(await lstat(folder)).isDirectory()) return;
     for (const name of await readdir(folder)) {
         const path = join(folder, name);
@@ -142,6 +146,92 @@ export async function privateFolder(folder: string): Promise<void> {
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const isMissing = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT";
+
+// Null for a file that vanished, which was freed or backed off
+export async function readEntry<T>(
+    folder: string,
+    name: string,
+    parseEntry: (text: string, name: string) => T | null,
+): Promise<T | null | "unreadable"> {
+    let text: string;
+    try {
+        const fh = await open(join(folder, name), constants.O_RDONLY | constants.O_NOFOLLOW);
+        try {
+            const st = await fh.stat();
+            if (!st.isFile() || st.size > maxFileBytes) return "unreadable";
+            text = await fh.readFile("utf8");
+        } finally {
+            await fh.close();
+        }
+    } catch (e) {
+        return isMissing(e) ? null : "unreadable";
+    }
+    return parseEntry(text, name) ?? "unreadable";
+}
+
+export type FileClaim<T> =
+    { kind: "reserved"; used: T } | { kind: "already_reserved" } | { kind: "over"; used: T };
+
+// The file is made before the folder is summed, so the later of two claims always sees the other
+export async function claimFile<T>(
+    folder: string,
+    orderId: string,
+    body: string,
+    sum: () => Promise<T>,
+    over: (used: T) => boolean,
+): Promise<FileClaim<T>> {
+    const file = join(folder, nameOf(orderId));
+    // Linked once written whole, so a crash leaves an uncounted temp file, never an empty one
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+        await create(tmp, body);
+        await link(tmp, file);
+    } catch (e) {
+        await unlink(tmp).catch(() => {});
+        if ((e as NodeJS.ErrnoException).code === "EEXIST") return { kind: "already_reserved" };
+        throw new LedgerError("ledger_io");
+    }
+    await unlink(tmp).catch(() => {});
+    let used: T;
+    try {
+        await syncFolder(folder);
+        used = await sum();
+    } catch (e) {
+        await unlink(file).catch(() => {});
+        throw e instanceof LedgerError ? e : new LedgerError("ledger_io");
+    }
+    if (over(used)) {
+        await unlink(file).catch(() => {});
+        return { kind: "over", used };
+    }
+    return { kind: "reserved", used };
+}
+
+// Rewrites an order's entry whole, or removes it when body is null
+export async function settleFile(
+    folder: string,
+    orderId: string,
+    body: string | null,
+): Promise<void> {
+    const file = join(folder, nameOf(orderId));
+    if (body === null) {
+        try {
+            await unlink(file);
+        } catch (e) {
+            if (!isMissing(e)) throw new LedgerError("ledger_io");
+        }
+        return;
+    }
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    try {
+        await create(tmp, body);
+        await rename(tmp, file);
+        await syncFolder(folder);
+    } catch {
+        await unlink(tmp).catch(() => {});
+        throw new LedgerError("ledger_io");
+    }
+}
 
 export class SpendLedger {
     private readonly dir: string;
@@ -189,22 +279,8 @@ export class SpendLedger {
         return JSON.stringify({ orderId, micros, state, at: this.now() });
     }
 
-    // Null for a file that vanished, which was freed or backed off
-    private async read(folder: string, name: string): Promise<Entry | null | "unreadable"> {
-        let text: string;
-        try {
-            const fh = await open(join(folder, name), constants.O_RDONLY | constants.O_NOFOLLOW);
-            try {
-                const st = await fh.stat();
-                if (!st.isFile() || st.size > maxFileBytes) return "unreadable";
-                text = await fh.readFile("utf8");
-            } finally {
-                await fh.close();
-            }
-        } catch (e) {
-            return isMissing(e) ? null : "unreadable";
-        }
-        return parse(text, name) ?? "unreadable";
+    private read(folder: string, name: string): Promise<Entry | null | "unreadable"> {
+        return readEntry(folder, name, parse);
     }
 
     // A file that cannot be read counts in full
@@ -225,7 +301,7 @@ export class SpendLedger {
         let sum = 0;
         // A settle's temp file is skipped since the file it replaces still counts
         for (const name of names) {
-            if (fileName.test(name)) sum += await this.count(folder, name);
+            if (entryName.test(name)) sum += await this.count(folder, name);
         }
         return sum;
     }
@@ -258,38 +334,20 @@ export class SpendLedger {
         }
     }
 
-    // The file is made before the day is summed, so the later of two tries always sees the other
     private async tryClaim(
         folder: string,
         orderId: string,
         micros: number,
         dailyCapMicros: number,
     ): Promise<Reservation> {
-        const file = join(folder, nameOf(orderId));
-        // Linked once written whole, so a crash leaves an uncounted temp file, never an empty one
-        const tmp = `${file}.${randomUUID()}.tmp`;
-        try {
-            await create(tmp, this.body(orderId, micros, "reserved"));
-            await link(tmp, file);
-        } catch (e) {
-            await unlink(tmp).catch(() => {});
-            if ((e as NodeJS.ErrnoException).code === "EEXIST") return "already_reserved";
-            throw new LedgerError("ledger_io");
-        }
-        await unlink(tmp).catch(() => {});
-        let used: number;
-        try {
-            await syncFolder(folder);
-            used = await this.total(folder);
-        } catch (e) {
-            await unlink(file).catch(() => {});
-            throw e instanceof LedgerError ? e : new LedgerError("ledger_io");
-        }
-        if (used > dailyCapMicros) {
-            await unlink(file).catch(() => {});
-            return "over_cap";
-        }
-        return "reserved";
+        const c = await claimFile(
+            folder,
+            orderId,
+            this.body(orderId, micros, "reserved"),
+            () => this.total(folder),
+            (used) => used > dailyCapMicros,
+        );
+        return c.kind === "over" ? "over_cap" : c.kind;
     }
 
     // True only when this call reserved the amount
@@ -302,26 +360,8 @@ export class SpendLedger {
         checkOrder(orderId);
         const held = this.mine.get(orderId);
         if (held === undefined) return;
-        const folder = join(this.dir, held.day);
-        const file = join(folder, nameOf(orderId));
-        if (!spent) {
-            try {
-                await unlink(file);
-            } catch (e) {
-                if (!isMissing(e)) throw new LedgerError("ledger_io");
-            }
-            this.mine.delete(orderId);
-            return;
-        }
-        const tmp = `${file}.${randomUUID()}.tmp`;
-        try {
-            await create(tmp, this.body(orderId, held.micros, "spent"));
-            await rename(tmp, file);
-            await syncFolder(folder);
-        } catch {
-            await unlink(tmp).catch(() => {});
-            throw new LedgerError("ledger_io");
-        }
+        const body = spent ? this.body(orderId, held.micros, "spent") : null;
+        await settleFile(join(this.dir, held.day), orderId, body);
         this.mine.delete(orderId);
     }
 
