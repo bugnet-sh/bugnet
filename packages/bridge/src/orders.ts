@@ -105,11 +105,14 @@ export class PaidOrders {
     }
 
     // A pay in flight is held too, so a retry waits for it instead of opening a second order
-    heldFor(key: string): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
+    heldFor(
+        key: string,
+        accept: (orderId: string) => boolean = () => true,
+    ): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
         this.sweep();
         let best: Entry | undefined;
         for (const e of this.entries.values()) {
-            if (!e.keys.includes(key) || e.state === "seen") continue;
+            if (!e.keys.includes(key) || e.state === "seen" || !accept(e.step.orderId)) continue;
             if (!best || e.at >= best.at) best = e;
         }
         return best && { ...best.step, state: best.state as "paying" | "paid" | "unknown" };

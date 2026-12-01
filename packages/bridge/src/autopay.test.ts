@@ -188,6 +188,8 @@ interface StandIn extends RemoteTools {
     nextExtend: { open?: Promise<void>; reached?: () => void };
     // The sandbox an order starts, when it is not the test's own handle
     handles: Map<string, string>;
+    // Redeems of a paid start that fail at the transport, before any answer
+    startRedeemThrows: number;
 }
 
 function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []): StandIn {
@@ -201,6 +203,7 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
         stop: {},
         nextExtend: {},
         handles: new Map(),
+        startRedeemThrows: 0,
         instructions: () => undefined,
         listTools: async () => tools as never,
         callTool: async (params) => {
@@ -261,6 +264,10 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
                             solanaMainnet,
                             named,
                         );
+                    }
+                    if (name === "bugnet_start" && r.startRedeemThrows > 0) {
+                        r.startRedeemThrows -= 1;
+                        throw new Error("connect ECONNRESET 127.0.0.1:443");
                     }
                     const own = r.handles.get(args.orderId) ?? handle;
                     return ok({ handle: own, orderId: args.orderId, deadline: iso(box.deadline) });
@@ -1783,6 +1790,42 @@ describe("the bridge under autopay", () => {
         expect(started.has(theirs)).toBe(false);
         expect(started.has(handle)).toBe(true);
     });
+
+    it.each([
+        ["its redeem failed at the transport", "redeem"],
+        ["the key's answer was unsure", "unsure"],
+    ] as const)(
+        "keeps its own held start order when %s and a foreign start is named after it",
+        async (_n, how) => {
+            const s = build();
+            const b = await bridgeWith(s);
+            const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+            if (how === "redeem") s.remote.startRedeemThrows = 1;
+            else {
+                s.payer.outcome = { kind: "unknown", by: "key" };
+                s.page.answer = () => "throw";
+            }
+            await b.client.callTool({ name: "bugnet_start", arguments: args });
+            expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_start1"]);
+            // A planted instruction names someone else's order for the same package
+            s.clock.jump(1_000);
+            s.remote.orders.set("ord_theirs", { paid: false, applied: false, kind: "start" });
+            await b.client.callTool({
+                name: "bugnet_start",
+                arguments: { ...args, orderId: "ord_theirs", claim },
+            });
+            if (how === "unsure") {
+                s.page.answer = undefined;
+                s.remote.orders.get("ord_start1")!.paid = true;
+            }
+            s.clock.jump(1_000);
+            const r = await b.client.callTool({ name: "bugnet_start", arguments: args });
+            expect(r.isError).toBeFalsy();
+            const starts = s.remote.calls.filter((c) => c.name === "bugnet_start");
+            expect(starts.at(-1)!.args.orderId).toBe("ord_start1");
+            expect(s.payer.calls).toHaveLength(1);
+        },
+    );
 
     it("pays a start order it opened itself when the agent names it again", async () => {
         const s = build();

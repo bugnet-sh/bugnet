@@ -637,14 +637,12 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         let held: PaymentStep | undefined;
         let forwarded = params;
         const fresh = freshStart(req, ctx);
+        // A fresh start uses only an order this bridge opened, and a foreign one never hides it
+        const usable = (id: string): boolean => name !== "bugnet_start" || orders.isOwn(id);
         let holding =
             !ownPayment && args.orderId === undefined && key !== null
-                ? orders.heldFor(key)
+                ? orders.heldFor(key, usable)
                 : undefined;
-        // A start held for an order this bridge did not open is never used for a fresh call
-        if (name === "bugnet_start" && holding && !orders.isOwn(holding.orderId)) {
-            holding = undefined;
-        }
         // A call that waited on a pay never opens an order, the held one is all it may use
         let waited = false;
         if (holding?.state === "paying") {
@@ -655,7 +653,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 ctx.mcpReq.signal.addEventListener("abort", () => resolve(), { once: true });
             });
             if (flight) await Promise.race([flight, aborted]);
-            const after = ctx.mcpReq.signal.aborted ? undefined : orders.heldFor(key!);
+            const after = ctx.mcpReq.signal.aborted ? undefined : orders.heldFor(key!, usable);
             if (!after || after.orderId !== holding.orderId || after.state === "paying") {
                 return toolError(unpaidText("timeout", holding));
             }
