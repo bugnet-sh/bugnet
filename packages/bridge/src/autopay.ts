@@ -100,6 +100,9 @@ export type Gate =
 
 type Reserved = { kind: "ok" } | { kind: "cap"; hit: CapHit } | { kind: "refused"; reason: string };
 
+// Who paid an order applied to a sandbox, by its ledger entry, and the untie a failed count needs
+type Count = { by: "autopay" | "hand"; untie?: { why: Untie; stop: Stop } };
+
 // Whole dollars print as a setting reads, such as $5
 export function dollars(micros: number): string {
     return micros % 1_000_000 === 0 ? `$${micros / 1_000_000}` : usdText(micros);
@@ -244,7 +247,7 @@ type Stop =
     | { code: "ended"; step: PaymentStep; byHand: boolean }
     | { code: "refunded"; step: PaymentStep; detail: string; byHand: boolean }
     | { code: "terms" }
-    | { code: "uncounted" };
+    | { code: "uncounted"; what: string | null };
 
 // Ends auto-extend for this deadline only, never for good
 type Park =
@@ -285,6 +288,8 @@ export class Autopay {
     private readonly owned = new Set<string>();
     // Sandboxes whose start could not join their task, which autopay never pays for again
     private readonly untiedHandles = new Map<string, Untie>();
+    // The stop each untie said, to say again with an end a payment under way then moved
+    private readonly untieStops = new Map<string, Stop>();
 
     constructor(deps: AutopayDeps) {
         this.deps = deps;
@@ -316,10 +321,11 @@ export class Autopay {
         if (isInputRequiredResult(result)) return;
         const r = result as CallToolResult;
         const sc = r.structuredContent as { handle?: unknown; deadline?: unknown } | undefined;
-        const handle = isHandle(args.handle)
-            ? args.handle
-            : isHandle(sc?.handle)
-              ? sc.handle
+        // A started sandbox is the one the result names, never a handle the agent passed
+        const handle = isHandle(sc?.handle)
+            ? sc.handle
+            : isHandle(args.handle)
+              ? args.handle
               : null;
         if (handle === null) return;
         if (tool === "bugnet_stop") return this.stopping(handle);
@@ -369,38 +375,47 @@ export class Autopay {
         const named = isHandle(sc?.handle) ? sc.handle : isHandle(args.handle) ? args.handle : null;
         const handle = adopted ?? (named !== null && this.owned.has(named) ? named : null);
         if (orderId === null || handle === null) return;
-        await this.countOrder(handle, orderId);
+        const c = await this.countOrder(handle, orderId);
+        if (c.untie) await this.untie(handle, c.untie.why, c.untie.stop);
     }
 
-    // Counts an order applied to an owned sandbox, true only when it wrote the order autopay lacked
-    private async countOrder(
-        handle: string,
-        orderId: string,
-        known?: TaskTotals,
-    ): Promise<boolean> {
+    // Counts an order applied to an owned sandbox, saying who paid it and any untie it needs
+    private async countOrder(handle: string, orderId: string, known?: TaskTotals): Promise<Count> {
         const task = handleTask(handle);
+        let lacked = false;
+        let terms: TaskTotals | undefined;
         try {
-            if ((await this.deps.tasks.has(task, orderId)) === true) return false;
+            const has = await this.deps.tasks.has(task, orderId);
+            if (has === true) return { by: "autopay" };
+            // An unreadable entry may be autopay's own, so only a missing one was paid by hand
+            lacked = has === false;
             const noted = this.deps.pay.orders.terms(orderId);
-            const terms =
+            terms =
                 known ??
                 (noted && noted.minutes !== null
                     ? { micros: noted.micros, minutes: noted.minutes }
                     : undefined);
             if (terms === undefined) {
-                await this.untie(handle, "autopay_terms");
-                return false;
+                const stop: Stop = { code: "terms" };
+                return { by: lacked ? "hand" : "autopay", untie: { why: "autopay_terms", stop } };
             }
-            if (!(await this.deps.tasks.record(task, orderId, terms))) return false;
+            if (!(await this.deps.tasks.record(task, orderId, terms))) return { by: "autopay" };
             this.deps.log.info("autopay counted a payment it did not make", {
                 handle: handleTag(handle),
                 orderId,
                 micros: terms.micros,
             });
-            return true;
+            return { by: "hand" };
         } catch {
-            await this.untie(handle, "autopay_ledger", { code: "uncounted" });
-            return false;
+            // Named only when the user paid it, an order of no minutes being an x402 allowance
+            const what =
+                !lacked || terms === undefined
+                    ? null
+                    : terms.minutes === 0
+                      ? "the x402 allowance"
+                      : "the extension";
+            const stop: Stop = { code: "uncounted", what };
+            return { by: lacked ? "hand" : "autopay", untie: { why: "autopay_ledger", stop } };
         }
     }
 
@@ -411,12 +426,15 @@ export class Autopay {
         await this.deps.tasks.markUntied(handle).catch(() => {
             this.deps.log.warn("autopay untied mark not kept", { handle: handleTag(handle) });
         });
-        const t = this.tracked.get(handle);
-        if (!t) return;
-        if (said) return this.stop(handle, t, said);
-        if (why === "autopay_terms") return this.stop(handle, t, { code: "terms" });
         const outcome = { kind: "unavailable" as const, reason: why };
-        this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
+        const stop: Stop =
+            said ??
+            (why === "autopay_terms"
+                ? { code: "terms" }
+                : { code: "payment", why: { kind: "outcome", outcome } });
+        this.untieStops.set(handle, stop);
+        const t = this.tracked.get(handle);
+        if (t) this.stop(handle, t, stop);
     }
 
     // A sandbox this bridge started, which auto-extend watches unless its start was not tied
@@ -700,7 +718,16 @@ export class Autopay {
         if (t.stopped) return;
         t.stopped = true;
         this.clearTimer(t);
-        const log = { handle: handleTag(handle), reason: why.code };
+        const cap = why.code === "cap" ? { cap: why.hit.cap } : {};
+        this.deps.log.warn("autopay stopped", {
+            handle: handleTag(handle),
+            reason: why.code,
+            ...cap,
+        });
+        this.note(handle, this.stopLine(t, why));
+    }
+
+    private stopLine(t: Tracked, why: Stop): string {
         const head = "Autopay stopped extending this sandbox";
         let line: string;
         switch (why.code) {
@@ -719,7 +746,6 @@ export class Autopay {
                     " To add time now, call bugnet_extend and the user pays that extension by " +
                     "hand " +
                     `at its link. ${this.raiseText(hit.cap)}`;
-                Object.assign(log, { cap: hit.cap });
                 break;
             }
             case "lifetime":
@@ -756,8 +782,11 @@ export class Autopay {
                 break;
             case "uncounted":
                 line =
-                    `${head}: it could not record the extension the user paid at its link in its ` +
-                    `task ledger.${this.endsAt(t)}`;
+                    why.what === null
+                        ? `${head}: it could not read or write its task ledger in ` +
+                          `~/.config/bugnet/tasks.${this.endsAt(t)}`
+                        : `${head}: it could not record ${why.what} the user paid at its link in ` +
+                          `its task ledger.${this.endsAt(t)}`;
                 break;
             case "terms":
                 line =
@@ -780,8 +809,13 @@ export class Autopay {
                       `extension was not confirmed (${why.detail}).${afterPaymentText(why.step)}`;
                 break;
         }
-        this.deps.log.warn("autopay stopped", log);
-        this.note(handle, line);
+        return line;
+    }
+
+    // Says the stop again once a payment under way at the untie moved the sandbox's end
+    private restate(handle: string, t: Tracked): void {
+        const stop = this.untieStops.get(handle);
+        if (stop) this.note(handle, this.stopLine(t, stop));
     }
 
     // Leaves this deadline as it is, and a later deadline or a use starts auto-extend again
@@ -1086,10 +1120,18 @@ export class Autopay {
                 t.deadline = end;
                 this.deadlines.set(handle, end);
             }
-            const byHand = await this.countOrder(handle, step.orderId, paidAsk);
-            // An untie said its stop line, and its mark is no spend to tell
-            if (this.untiedHandles.has(handle)) return;
-            return this.extended(handle, t, again, paidAsk, byHand);
+            // Untied before this count, by another call while this payment was under way
+            const was = this.untiedHandles.has(handle);
+            const c = await this.countOrder(handle, step.orderId, paidAsk);
+            // A hand payment this count could not record is told by its stop line alone
+            if (c.untie && c.by === "hand" && !was) {
+                return this.untie(handle, c.untie.why, c.untie.stop);
+            }
+            const untied = was || c.untie !== undefined;
+            await this.extended(handle, t, again, paidAsk, c.by === "hand", untied);
+            if (c.untie) await this.untie(handle, c.untie.why, c.untie.stop);
+            if (was) this.restate(handle, t);
+            return;
         }
         // An order the task lacks was paid by hand, so its stop line never says autopay paid it
         const lacked = await this.deps.tasks
@@ -1220,28 +1262,35 @@ export class Autopay {
         result: CallToolResult,
         paid: TaskTotals,
         byHand = false,
+        untied = false,
     ): Promise<void> {
         const d = (result.structuredContent as { deadline?: unknown } | undefined)?.deadline;
         const deadline = typeof d === "string" ? Date.parse(d) : NaN;
-        const total = await this.deps.tasks
-            .totals(handleTask(handle))
-            .catch(() => ({ micros: 0, minutes: 0 }));
+        // An untied sandbox's ledger holds its mark, not its spend, so no task total is told
+        const total = untied
+            ? null
+            : await this.deps.tasks
+                  .totals(handleTask(handle))
+                  .catch(() => ({ micros: 0, minutes: 0 }));
         this.deps.log.info("autopay extended", {
             handle: handleTag(handle),
             micros: paid.micros,
             minutes: paid.minutes,
-            taskMicros: total.micros,
+            ...(total ? { taskMicros: total.micros } : {}),
         });
-        const task = `task: ${usdText(total.micros)} of ${dollars(this.deps.settings.taskMicros)}`;
+        const cap = dollars(this.deps.settings.taskMicros);
+        const task = total === null ? "" : `task: ${usdText(total.micros)} of ${cap} spent`;
         // A payment made by hand at the link is never told as autopay's own
         this.note(
             handle,
             byHand
                 ? `This sandbox was extended by ${paid.minutes} min with the order the user paid ` +
-                      `at its link (${usdText(paid.micros)}; ${task} spent).`
+                      `at its link (${usdText(paid.micros)}${task && `; ${task}`}).`
                 : `Autopay extended this sandbox by ${paid.minutes} min for ` +
-                      `${usdText(paid.micros)} (${task} spent).`,
+                      `${usdText(paid.micros)}${task && ` (${task})`}.`,
         );
+        // An untied sandbox is never extended again, so nothing more is scheduled
+        if (untied) return;
         if (!Number.isFinite(deadline)) {
             return this.schedule(handle, t, this.deps.now() + retryMs);
         }

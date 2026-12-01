@@ -2030,6 +2030,14 @@ describe("the bridge under autopay", () => {
                 "refunded automatically, so do not pay it again.",
         ],
         [
+            "the gateway never answered its redeem",
+            "silent",
+            "Autopay stopped extending this sandbox: the extension from the order the user paid " +
+                "at its link (ord_extend1) was not confirmed (Bugnet's gateway did not answer in " +
+                'time). Order ord_extend1 is paid: call bugnet_extend again with orderId "ord_extend1" ' +
+                `and claim "${claim}" to use it, and never pay it again.`,
+        ],
+        [
             "the sandbox ended first",
             "ended",
             "Autopay stopped extending this sandbox: the sandbox ended before the order the user " +
@@ -2044,7 +2052,16 @@ describe("the bridge under autopay", () => {
         await b.client.callTool({ name: "bugnet_extend", arguments: ext });
         s.remote.orders.get("ord_extend1")!.paid = true;
         if (how === "lost") s.remote.redeemFails = true;
-        else if (how === "refunded") {
+        else if (how === "silent") {
+            const inner = s.remote.callTool;
+            s.remote.callTool = async (params, opts) => {
+                const a = params.arguments as { orderId?: string };
+                if (params.name === "bugnet_extend" && a.orderId) {
+                    throw new Error("connect ECONNRESET 127.0.0.1:443");
+                }
+                return inner(params, opts);
+            };
+        } else if (how === "refunded") {
             s.remote.redeemAnswer = failed("extend: the price of more time changed.", {
                 refusal: "abandoned",
             });
@@ -2052,6 +2069,224 @@ describe("the bridge under autopay", () => {
         await s.clock.advance(checkAt, s.autopay);
         expect(s.autopay.takeNotes(handle)).toEqual([line]);
         expect(s.payer.calls).toEqual([]);
+    });
+
+    it("names the x402 allowance the user paid when its ledger write fails", async () => {
+        const s = await started({ settings: { taskMicros: 6_000 } });
+        const b = await bridgeWith(s);
+        const budget = { handle, amountUsd: "1.00", confirmPriceUsd: "1.003" };
+        const capped = await b.client.callTool({ name: "bugnet_x402_budget", arguments: budget });
+        expect(text(capped)).toContain("would pass task_usd");
+        s.remote.orders.get("ord_allowance1")!.paid = true;
+        const failure = Object.assign(new Error("full disk"), { code: "ENOSPC" });
+        vi.spyOn(s.tasks, "record").mockRejectedValueOnce(failure);
+        const r = await b.client.callTool({
+            name: "bugnet_x402_budget",
+            arguments: { ...budget, orderId: "ord_allowance1", claim },
+        });
+        expect(text(r)).toContain(
+            "Autopay stopped extending this sandbox: it could not record the x402 allowance the " +
+                `user paid at its link in its task ledger. It ends at ${iso(testNow + 10 * minute)}.`,
+        );
+        expect(await s.tasks.untied(handle)).toBe(true);
+    });
+
+    it("tells an extension autopay paid, then the stop, when its unreadable entry cannot be written", async () => {
+        const s = await started();
+        vi.spyOn(s.tasks, "has").mockResolvedValueOnce("unreadable");
+        const failure = Object.assign(new Error("denied"), { code: "EACCES" });
+        vi.spyOn(s.tasks, "record").mockRejectedValueOnce(failure);
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_extend1"]);
+        expect(await s.tasks.untied(handle)).toBe(true);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay extended this sandbox by 10 min for $0.003355.",
+            "Autopay stopped extending this sandbox: it could not read or write its task ledger " +
+                `in ~/.config/bugnet/tasks. It ends at ${iso(testNow + 20 * minute)}.`,
+        ]);
+    });
+
+    it("still tells an extension autopay paid when another call untied the sandbox meanwhile", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        let reach = () => {};
+        const reached = new Promise<void>((resolve) => {
+            reach = resolve;
+        });
+        let open = () => {};
+        s.payer.open = new Promise<void>((resolve) => {
+            open = resolve;
+        });
+        s.payer.reached = reach;
+        const check = s.clock.advance(checkAt, s.autopay);
+        await reached;
+        // A hand payment the bridge never saw, whose cost it cannot tell, unties the sandbox
+        s.remote.orders.set("ord_hand", { paid: true, applied: false, kind: "allowance" });
+        const r = await b.client.callTool({
+            name: "bugnet_x402_budget",
+            arguments: {
+                handle,
+                amountUsd: "1.00",
+                confirmPriceUsd: "1.003",
+                orderId: "ord_hand",
+                claim,
+            },
+        });
+        expect(text(r)).toContain("Autopay could not tell what an order paid by hand cost");
+        open();
+        await check;
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay extended this sandbox by 10 min for $0.003355.",
+            "Autopay could not tell what an order paid by hand cost, so it stopped paying for " +
+                `this sandbox. It ends at ${iso(testNow + 20 * minute)}.`,
+        ]);
+    });
+
+    // A start this bridge opened, named by the agent, with the gate held open until released
+    const namedStart = (s: Setup) => {
+        s.remote.orders.set("ord_x", { paid: false, applied: false, kind: "start" });
+        s.pay.orders.markOwn("ord_x");
+        const gate = s.autopay.gate.bind(s.autopay);
+        const latches = [0, 1].map(() => {
+            let reach = () => {};
+            const reached = new Promise<void>((resolve) => {
+                reach = resolve;
+            });
+            let open = () => {};
+            const opened = new Promise<void>((resolve) => {
+                open = resolve;
+            });
+            return { reach, reached, open, opened };
+        });
+        const spy = vi.spyOn(s.autopay, "gate");
+        for (const l of latches) {
+            spy.mockImplementationOnce(async (...a) => {
+                l.reach();
+                await l.opened;
+                return gate(...a);
+            });
+        }
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        return { latches, args, named: { ...args, orderId: "ord_x", claim } };
+    };
+    const startsSent = (s: Setup) => s.remote.calls.filter((c) => c.name === "bugnet_start");
+
+    it("pays an own start once when two calls name it during the gate", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const { latches, named } = namedStart(s);
+        const first = b.client.callTool({ name: "bugnet_start", arguments: named });
+        await latches[0]!.reached;
+        const second = b.client.callTool({ name: "bugnet_start", arguments: named });
+        await vi.waitFor(() => expect(startsSent(s)).toHaveLength(2));
+        await new Promise((r) => setTimeout(r, 20));
+        latches[0]!.open();
+        latches[1]!.open();
+        const [one, two] = await Promise.all([first, second]);
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_x"]);
+        // The second waits on the first, so it never hands out the link of an order being paid
+        expect((one.structuredContent as { handle: string }).handle).toBe(handle);
+        expect((two.structuredContent as { handle: string }).handle).toBe(handle);
+    });
+
+    it("leaves the order a call pays alone when a duplicate naming it is cancelled", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const { latches, args, named } = namedStart(s);
+        let reach = () => {};
+        const paying = new Promise<void>((resolve) => {
+            reach = resolve;
+        });
+        let pay = () => {};
+        s.payer.open = new Promise<void>((resolve) => {
+            pay = resolve;
+        });
+        s.payer.reached = reach;
+        const first = b.client.callTool({ name: "bugnet_start", arguments: named });
+        await latches[0]!.reached;
+        const cancel = new AbortController();
+        const duplicate = b.client.callTool(
+            { name: "bugnet_start", arguments: named },
+            { signal: cancel.signal },
+        );
+        await vi.waitFor(() => expect(startsSent(s)).toHaveLength(2));
+        await new Promise((r) => setTimeout(r, 20));
+        latches[0]!.open();
+        await paying;
+        cancel.abort();
+        await expect(duplicate).rejects.toThrow();
+        // A duplicate that reached the gate would go on now
+        latches[1]!.open();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(await s.tasks.totals(orderTask("ord_x"))).toEqual({ micros: 50_000, minutes: 10 });
+        let done = false;
+        const next = b.client.callTool({ name: "bugnet_start", arguments: args }).then((r) => {
+            done = true;
+            return r;
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(done).toBe(false);
+        pay();
+        await Promise.all([first, next]);
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_x"]);
+        expect(startsSent(s).filter((c) => c.args.orderId === undefined)).toEqual([]);
+    });
+
+    it("never pays for a call cancelled during the gate, and frees what the gate held", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        const before = await s.tasks.totals(handleTask(handle));
+        const gate = s.autopay.gate.bind(s.autopay);
+        let reach = () => {};
+        const reached = new Promise<void>((resolve) => {
+            reach = resolve;
+        });
+        let open = () => {};
+        const opened = new Promise<void>((resolve) => {
+            open = resolve;
+        });
+        vi.spyOn(s.autopay, "gate").mockImplementationOnce(async (...a) => {
+            const g = await gate(...a);
+            reach();
+            await opened;
+            return g;
+        });
+        const cancel = new AbortController();
+        const call = b.client.callTool(
+            { name: "bugnet_extend", arguments: ext },
+            { signal: cancel.signal },
+        );
+        await reached;
+        expect(await s.tasks.totals(handleTask(handle))).not.toEqual(before);
+        cancel.abort();
+        await expect(call).rejects.toThrow();
+        await new Promise((r) => setTimeout(r, 20));
+        open();
+        await vi.waitFor(async () =>
+            expect(await s.tasks.totals(handleTask(handle))).toEqual(before),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        expect(s.payer.calls).toEqual([]);
+    });
+
+    it("never moves an owned sandbox's deadline for a start that names its handle", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        const other = "sbx_" + "o".repeat(26);
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const a = params.arguments as { orderId?: string };
+            if (params.name !== "bugnet_start" || !a.orderId) return inner(params, opts);
+            await inner(params, opts);
+            return ok({ handle: other, orderId: a.orderId, deadline: iso(testNow + 30 * minute) });
+        };
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05", handle },
+        });
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
     });
 
     it("counts an order autopay opened and the user then paid by hand, without untying", async () => {
