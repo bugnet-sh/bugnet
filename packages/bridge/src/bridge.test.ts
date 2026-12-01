@@ -729,18 +729,21 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
         }
     });
 
-    it("returns the payment step unchanged when pay is missing, declines, or is turned off", async () => {
+    it("gives the order's own payment step when pay is missing, declines, or is turned off", async () => {
+        const missing = { kind: "unavailable", reason: "start" } as const;
+        const blocked = { kind: "declined", reason: "payer_blocked" } as const;
         const payers = [
-            (p: TestPayments) =>
-                payingPayer(p, { outcome: { kind: "unavailable", reason: "start" }, pays: false }),
-            (p: TestPayments) =>
-                payingPayer(p, {
-                    outcome: { kind: "declined", reason: "payer_blocked" },
-                    pays: false,
-                }),
-            () => null,
-        ];
-        for (const make of payers) {
+            [
+                (p: TestPayments) => payingPayer(p, { outcome: missing, pays: false }),
+                notPaidLine({ kind: "outcome", outcome: missing }),
+            ],
+            [
+                (p: TestPayments) => payingPayer(p, { outcome: blocked, pays: false }),
+                notPaidLine({ kind: "outcome", outcome: blocked }),
+            ],
+            [() => null, null],
+        ] as const;
+        for (const [make, why] of payers) {
             const gw = await gateway(requirePayments());
             const b = await bridge({
                 gateway: gw.url,
@@ -756,6 +759,12 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
             expect(s.payUrl).toBe(`${testPayOrigin}/o/${s.orderId}`);
             expect(s.claim).toMatch(/^[A-Za-z0-9_-]{43}$/);
             expect(gw.payments.orders).toHaveLength(1);
+            // A failed pay leads with why, and every step then with the link line
+            const lines = (r.content as { text: string }[])[0]!.text.split("\n");
+            expect(lines.slice(0, why === null ? 1 : 2)).toEqual([
+                ...(why === null ? [] : [why]),
+                `Pay $0.05 USDC here: ${s.payUrl}`,
+            ]);
         }
     });
 });
@@ -1441,6 +1450,18 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect((r.structuredContent as { handle: string }).handle).toBe(testHandle);
         expect(payer.calls).toHaveLength(1);
         expect(b.urls).toEqual([payer.calls[0]!.step.payUrl]);
+        // Both the 2025 prompt and the 2026 dialog say first why the wallet did not pay
+        const why = notPaidLine({
+            kind: "outcome",
+            outcome: { kind: "unavailable", reason: "start" },
+        });
+        const id = payer.calls[0]!.step.orderId;
+        expect(b.prompts).toEqual([
+            era === "legacy"
+                ? `${why} Pay $0.05 USDC to start your Bugnet sandbox`
+                : `${why} Pay $0.05 USDC for Bugnet order ${id} with a Solana wallet in your ` +
+                  "browser. The agent goes on once it is paid.",
+        ]);
     });
 
     it("polls a payment pay left settling, without asking the user", async () => {
@@ -1949,6 +1970,7 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(remote.calls).toHaveLength(1);
     });
 
+    // A 2025 client's declined prompt has its own test with the prompt that closes itself
     it.skipIf(era === "legacy")(
         "answers a declined link with the payment step and forwards nothing",
         async () => {
@@ -2792,6 +2814,37 @@ describe("x402 allowances and the key signer", () => {
         expect(payer.calls).toEqual([]);
         expect(b.lines.some((l) => JSON.parse(l).why === "pay_to")).toBe(true);
     });
+
+    it.each([
+        ["pay_to", { payTo: "Attacker" }],
+        ["network", { network: "eip155:8453" }],
+    ] as const)(
+        "sends a %s refusal to the held link with its reason, and the next start to the same link",
+        async (check, over) => {
+            const first = (stepResult().structuredContent as { accepts: object[] }).accepts[0];
+            const remote = fakeRemote(() => stepResult({ accepts: [{ ...first, ...over }] }));
+            const payer = payingPayer(testPayments());
+            const pins = { payTo: ["P"], allowancePayTo: ["A"] };
+            const pay = devPay(testPayments(), payer, { pins, status: async () => "unpaid" });
+            const b = await bridge({ remote, deps: { pay } });
+            const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            const why = notPaidLine({
+                kind: "check",
+                check,
+                askedMicros: 50_000,
+                confirmedMicros: 50_000,
+            });
+            expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q", [why])));
+            expect(pay.orders.heldFor(key)).toMatchObject({
+                orderId: standInOrder,
+                state: "unknown",
+            });
+            const again = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            expect(again).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+            expect(remote.calls).toHaveLength(1);
+            expect(payer.calls).toEqual([]);
+        },
+    );
 
     it("never puts the wallet key or the signed transaction in a tool result or the log", async () => {
         const jwk = generateKeyPairSync("ed25519").privateKey.export({ format: "jwk" });
