@@ -3256,7 +3256,15 @@ describe("settling past an order's deadline", () => {
 
     it("adds nothing to a settling refusal for an order the agent named with its claim", async () => {
         const remote = gateway();
-        const b = await bridge({ remote, deps: { pay: devPay(testPayments(), null) } });
+        const payments = testPayments();
+        const pay = devPay(
+            payments,
+            payingPayer(payments, { pays: false, outcome: { kind: "unknown", by: "pay" } }),
+            { status: async () => "unpaid", read: async () => early },
+        );
+        const b = await bridge({ remote, deps: { pay } });
+        // The order is held, and the agent then names it with the claim it was given
+        await b.client.callTool({ name: "bugnet_start", arguments: args });
         const named = { ...args, orderId: standInOrder, claim: standInClaim };
         const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
         const text = (r.content as { text: string }[]).map((c) => c.text).join("\n");
