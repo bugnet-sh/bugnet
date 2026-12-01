@@ -1973,6 +1973,46 @@ describe("the bridge under autopay", () => {
         },
     );
 
+    const ledgerStop = (end: number) =>
+        "Autopay stopped extending this sandbox. The wallet on this computer did not pay: " +
+        "autopay could not read or write its task ledger in ~/.config/bugnet/tasks. " +
+        `It ends at ${iso(end)}.`;
+
+    it.each([
+        ["auto-extend applies it", "timer"],
+        ["the agent's bugnet_extend applies it", "agent"],
+    ] as const)(
+        "unties when a hand-paid extension cannot be written to the ledger and %s",
+        async (_n, how) => {
+            const s = await started({ settings: { taskMicros: 6_000 } });
+            const b = await bridgeWith(s);
+            s.remote.statusFails = 1;
+            await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+            s.remote.orders.get("ord_extend1")!.paid = true;
+            const failure = Object.assign(new Error("full disk"), { code: "ENOSPC" });
+            vi.spyOn(s.tasks, "record").mockRejectedValueOnce(failure);
+            let notes: string[];
+            if (how === "timer") {
+                await s.clock.advance(checkAt, s.autopay);
+                notes = s.autopay.takeNotes(handle);
+            } else {
+                const r = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+                notes = text(r)
+                    .split("\n")
+                    .filter((l) => l.startsWith("Autopay"));
+                expect(text(r)).not.toContain("$100.00");
+            }
+            expect(s.box.deadline).toBe(testNow + 20 * minute);
+            expect(await s.tasks.untied(handle)).toBe(true);
+            // One stop line with the new end, and no line that counts the untied mark as spend
+            expect(notes).toEqual([ledgerStop(testNow + 20 * minute)]);
+            const paidByKey = s.payer.calls.length;
+            const next = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+            expect(text(next)).toContain("autopay could not read or write its task ledger");
+            expect(s.payer.calls).toHaveLength(paidByKey);
+        },
+    );
+
     it("counts an order autopay opened and the user then paid by hand, without untying", async () => {
         const s = await started();
         const b = await bridgeWith(s);

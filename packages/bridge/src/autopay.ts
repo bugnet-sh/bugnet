@@ -371,8 +371,7 @@ export class Autopay {
         await this.countOrder(handle, orderId);
     }
 
-    // The one rule for an order applied to a sandbox of this bridge, whoever paid it
-    // True when the task lacked the order, so someone other than autopay paid it
+    // Counts an order applied to an owned sandbox, true only when it wrote the order autopay lacked
     private async countOrder(
         handle: string,
         orderId: string,
@@ -389,7 +388,7 @@ export class Autopay {
                     : undefined);
             if (terms === undefined) {
                 await this.untie(handle, "autopay_terms");
-                return true;
+                return false;
             }
             if (!(await this.deps.tasks.record(task, orderId, terms))) return false;
             this.deps.log.info("autopay counted a payment it did not make", {
@@ -1067,7 +1066,16 @@ export class Autopay {
         ).catch(() => null);
         if (again && !again.isError) {
             orders.drop(step.orderId);
+            // The new end is kept first, so a stop line from the count below names it
+            const d = (again.structuredContent as { deadline?: unknown } | undefined)?.deadline;
+            const end = typeof d === "string" ? Date.parse(d) : NaN;
+            if (Number.isFinite(end)) {
+                t.deadline = end;
+                this.deadlines.set(handle, end);
+            }
             const byHand = await this.countOrder(handle, step.orderId, paidAsk);
+            // An untie said its stop line, and its mark is no spend to tell
+            if (this.untiedHandles.has(handle)) return;
             return this.extended(handle, t, again, paidAsk, byHand);
         }
         // No answer in time may still have applied it, so the paid order stays held for the agent
