@@ -1924,6 +1924,20 @@ describe("the bridge under autopay", () => {
         expect(s.payer.calls).toHaveLength(1);
     });
 
+    it("words a price refusal with no wallet without a wallet as its subject", async () => {
+        const s = build();
+        s.pay.payer = null;
+        const b = await bridgeWith(s, false);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.04" },
+        });
+        expect(text(r).split("\n").slice(0, 2)).toEqual([
+            "Bugnet's order asks $0.05 USDC, more than the confirmed $0.04.",
+            `Pay $0.05 USDC here: ${testPayOrigin}/o/ord_start1`,
+        ]);
+    });
+
     it("checks the daily cap before the key signs", async () => {
         const s = build();
         s.today.micros = 4_990_000;

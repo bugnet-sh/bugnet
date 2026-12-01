@@ -96,6 +96,27 @@ describe("why the wallet on this computer did not pay", () => {
         expect(notPaidLine(why)).toBe(lead + rest);
     });
 
+    it.each([
+        [
+            { kind: "check", check: "price", askedMicros: 60_000, confirmedMicros: 50_000 },
+            "Bugnet's order asks $0.06 USDC, more than the confirmed $0.05.",
+        ],
+        [
+            { kind: "check", check: "price", askedMicros: 60_000, confirmedMicros: null },
+            "The call named no confirmed price.",
+        ],
+        [
+            { kind: "check", check: "network", askedMicros: 1, confirmedMicros: 1 },
+            "Bugnet's order is not for USDC on Solana mainnet.",
+        ],
+        [
+            { kind: "check", check: "pay_to", askedMicros: 1, confirmedMicros: 1 },
+            "Bugnet's order pays a wallet that ~/.config/bugnet/mcp.toml does not pin.",
+        ],
+    ] as const)("words %j with no wallet on this computer", (why, line) => {
+        expect(notPaidLine({ ...why, wallet: false })).toBe(line);
+    });
+
     it("never passes on a refusal that is not a plain code", () => {
         const line = notPaidLine({
             kind: "outcome",

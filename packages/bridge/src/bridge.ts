@@ -728,6 +728,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 check: why,
                 askedMicros: paid.amountMicros,
                 confirmedMicros: confirmed,
+                ...(pay.payer ? {} : { wallet: false as const }),
             });
         }
         // With no wallet nothing tried or held off the order, so the link comes with no reason line
