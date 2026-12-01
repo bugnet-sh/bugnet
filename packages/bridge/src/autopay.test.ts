@@ -57,6 +57,8 @@ interface Clock {
     timers: Timers;
     pending(): number[];
     advance(ms: number, autopay: Autopay): Promise<void>;
+    // Moves time without running timers, as a slow call does
+    jump(ms: number): void;
 }
 
 function fakeClock(start = testNow): Clock {
@@ -77,6 +79,9 @@ function fakeClock(start = testNow): Clock {
             },
         },
         pending: () => queue.map((q) => q.at - t).sort((a, b) => a - b),
+        jump(ms) {
+            t += ms;
+        },
         async advance(ms, autopay) {
             const end = t + ms;
             for (;;) {
@@ -100,8 +105,9 @@ interface Box {
     deadline: number;
     readyAt: number;
     extensions: Record<string, unknown>[];
-    // What an extend without an order answers instead of a payment step
+    // What an extend without an order answers instead of a payment step, for refuseTimes calls
     refuse?: CallToolResult;
+    refuseTimes?: number;
 }
 
 const more = (over: Record<string, unknown> = {}) => ({
@@ -223,7 +229,10 @@ function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []):
                     paid.applied = true;
                     return ok({ orderId: args.orderId, deadline: iso(box.deadline) });
                 }
-                if (box.refuse && kind === "extend") return box.refuse;
+                if (box.refuse && kind === "extend" && (box.refuseTimes ?? 1) > 0) {
+                    if (box.refuseTimes !== undefined) box.refuseTimes -= 1;
+                    return box.refuse;
+                }
                 if (kind === "extend" && r.nextExtend.open) {
                     const { open: wait, reached } = r.nextExtend;
                     r.nextExtend = {};
@@ -676,6 +685,109 @@ describe("auto-extend", () => {
         expect(names(s)).toEqual(["bugnet_status"]);
         expect(s.payer.calls).toEqual([]);
         expect(s.clock.pending()).toEqual([30_000]);
+    });
+
+    it("takes the gateway's own exceeds_lifetime reason on an extend refusal", async () => {
+        const s = await started({
+            box: { refuse: failed("extend: no more time", { reason: "exceeds_lifetime" }) },
+        });
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toContain(
+            "it has reached the longest time a sandbox can run",
+        );
+        expect(s.clock.pending()).toEqual([]);
+    });
+
+    it.each([
+        [
+            "a slow gateway that charged nothing",
+            "extend: Bugnet answered slowly, so nothing was charged. Calling bugnet_extend again extends it.",
+        ],
+        ["a price that moved", "extend: small-10m-more costs $0.004, tell the user that price."],
+    ])("tries again after %s, then extends", async (_n, refusal) => {
+        const s = await started({ box: { refuse: failed(refusal), refuseTimes: 1 } });
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        expect(s.clock.pending()).toEqual([30_000]);
+        await s.clock.advance(30_000, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+    });
+
+    it("tries again after a ledger it could not read once", async () => {
+        const s = await started();
+        let reads = 0;
+        s.today.read = () => {
+            reads += 1;
+            if (reads === 1) throw new Error("EIO");
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        await s.clock.advance(30_000, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("parks, never stops, on a refusal that lasts, and goes on at a later deadline", async () => {
+        const detail = "extend: small-10m-more does not extend this sandbox.";
+        const s = await started({ box: { refuse: failed(detail) } });
+        await s.clock.advance(10 * minute, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            `Autopay did not extend this sandbox: the extension was refused (${detail}). It ` +
+                `ends at ${iso(testNow + 10 * minute)}. Call bugnet_extend to add time.`,
+        ]);
+        s.box.refuse = undefined;
+        s.box.deadline = testNow + 30 * minute;
+        s.autopay.observe("bugnet_status", { handle }, ok({ deadline: iso(s.box.deadline) }));
+        s.autopay.touch(handle);
+        await s.clock.advance(16 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("opens no order with less than 90 s left", async () => {
+        const s = await started({ box: { deadline: testNow + 30 * minute } });
+        await s.clock.advance(30 * minute - extendLeadMs, s.autopay);
+        s.autopay.takeNotes(handle);
+        await s.clock.advance(extendLeadMs - 80_000, s.autopay);
+        s.autopay.touch(handle);
+        await s.clock.advance(0, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_status"]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay did not extend this sandbox: it is too close to the deadline. It ends at " +
+                `${iso(testNow + 30 * minute)}. Call bugnet_extend to add time.`,
+        ]);
+    });
+
+    it("pays nothing when the order came back with less than 90 s left", async () => {
+        const s = await started();
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const r = await inner(params, opts);
+            // The gateway took until 60 s before the deadline to open the order
+            if (params.name === "bugnet_extend") s.clock.jump(3 * minute);
+            return r;
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend"]);
+        expect(s.payer.calls).toEqual([]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+        expect(s.autopay.takeNotes(handle)[0]).toContain("it is too close to the deadline");
+    });
+
+    it("tells the agent a paid order is refunded when the sandbox ended before its redeem", async () => {
+        const s = await started();
+        s.remote.redeemAnswer = failed(
+            "extend: this sandbox has ended and everything in it was deleted. Quote and start a new one.",
+        );
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: it paid order ord_extend1 for more time, " +
+                "but the sandbox ended first. Order ord_extend1 (claim " +
+                `"${claim}") can no longer be used. If it was paid, it is refunded ` +
+                "automatically, so do not pay it again.",
+        ]);
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toBeUndefined();
     });
 
     it("stops when the sandbox is no longer running", async () => {

@@ -15,6 +15,7 @@ import {
     orderKey,
     readUnsure,
     recordPay,
+    spentOrderText,
     spentOutcome,
     spentRefusals,
     unpaidText,
@@ -218,13 +219,21 @@ type Stop =
     | { code: "cap"; hit: CapHit }
     | { code: "lifetime" }
     | { code: "payment"; why: NotPaid }
-    | { code: "refused"; detail: string }
     | { code: "unconfirmed"; step: PaymentStep; detail: string }
     | { code: "unsure"; step: PaymentStep }
     | { code: "review"; step: PaymentStep }
-    | { code: "gone"; text: string };
+    | { code: "gone"; text: string }
+    | { code: "ended"; step: PaymentStep };
 
-type Park = "idle" | "gateway" | "no_offer" | "busy";
+// Ends auto-extend for this deadline only, never for good
+type Park =
+    | { why: "idle" | "gateway" | "no_offer" | "busy" | "ledger" | "late" }
+    | { why: "refused"; detail: string };
+
+// States a sandbox never comes back from
+const ended: ReadonlySet<unknown> = new Set(["ended", "failed", "stopping"]);
+// Paying and applying an extension needs this much time before the deadline
+export const minLeftMs = 90_000;
 
 interface Tracked {
     deadline: number | null;
@@ -238,7 +247,7 @@ interface Tracked {
     // Stopped for good, so no later deadline brings auto-extend back
     stopped: boolean;
     // Why the check at this deadline did not extend, until a later deadline or a use
-    parked: Park | null;
+    parked: Park["why"] | null;
 }
 
 export class Autopay {
@@ -636,9 +645,6 @@ export class Autopay {
             case "payment":
                 line = `${head}. ${notPaidLine(why.why)}${this.endsAt(t)}`;
                 break;
-            case "refused":
-                line = `${head}: the extension failed (${why.detail}).${this.endsAt(t)}`;
-                break;
             case "unsure":
                 line =
                     `${head}: it cannot tell yet whether its payment for order ` +
@@ -653,6 +659,11 @@ export class Autopay {
             case "gone":
                 line = `${head}: ${why.text}${this.endsAt(t)}`;
                 break;
+            case "ended":
+                line =
+                    `${head}: it paid order ${why.step.orderId} for more time, but the sandbox ` +
+                    `ended first.${spentOrderText(why.step)}`;
+                break;
             case "unconfirmed":
                 line =
                     `${head}: it paid order ${why.step.orderId} for more time, but the ` +
@@ -664,29 +675,47 @@ export class Autopay {
     }
 
     // Leaves this deadline as it is, and a later deadline or a use starts auto-extend again
-    private park(handle: string, t: Tracked, why: Park): void {
-        t.parked = why;
+    private park(handle: string, t: Tracked, park: Park): void {
+        t.parked = park.why;
         this.clearTimer(t);
-        this.deps.log.info("autopay did not extend", { handle: handleTag(handle), reason: why });
+        this.deps.log.info("autopay did not extend", {
+            handle: handleTag(handle),
+            reason: park.why,
+        });
         const head = "Autopay did not extend this sandbox";
         const cause =
-            why === "idle"
-                ? `${head}, since no call used it for ${idleMs / 60_000} minutes.`
-                : why === "no_offer"
-                  ? `${head}: no extension was on offer.`
-                  : why === "busy"
-                    ? `${head}: an extension the agent asked for was still under way.`
-                    : `${head}: Bugnet's gateway did not answer.`;
+            park.why === "refused"
+                ? `${head}: the extension was refused (${park.detail}).`
+                : {
+                      idle: `${head}, since no call used it for ${idleMs / 60_000} minutes.`,
+                      no_offer: `${head}: no extension was on offer.`,
+                      busy: `${head}: an extension the agent asked for was still under way.`,
+                      gateway: `${head}: Bugnet's gateway did not answer.`,
+                      ledger:
+                          `${head}: autopay could not read or write its task ledger in ` +
+                          "~/.config/bugnet/tasks.",
+                      late: `${head}: it is too close to the deadline.`,
+                  }[park.why];
         this.note(handle, `${cause}${this.endsAt(t)} Call bugnet_extend to add time.`);
     }
 
-    private retry(handle: string, t: Tracked, why: Park): void {
+    // A one-off failure that charged nothing is tried again while there is time, then parks
+    private retry(handle: string, t: Tracked, park: Park): void {
         if (t.deadline !== null && t.deadline - this.deps.now() > retryMs + movedMs) {
-            this.deps.log.info("autopay retries", { handle: handleTag(handle), reason: why });
+            this.deps.log.info("autopay retries", { handle: handleTag(handle), reason: park.why });
             this.schedule(handle, t, this.deps.now() + retryMs);
             return;
         }
-        this.park(handle, t, why);
+        this.park(handle, t, park);
+    }
+
+    // The time left caps every call, and a deadline too close for a payment opens no order
+    private left(t: Tracked): number {
+        return t.deadline === null ? 0 : t.deadline - this.deps.now();
+    }
+
+    private callMs(t: Tracked, most: number): number {
+        return Math.max(1_000, Math.min(most, this.left(t)));
     }
 
     private async call(
@@ -714,7 +743,7 @@ export class Autopay {
                     handle: handleTag(handle),
                     err: e instanceof Error ? e.message.slice(0, 200) : "unknown",
                 });
-                if (!t.stopped && t.timer === undefined) this.park(handle, t, "gateway");
+                if (!t.stopped && t.timer === undefined) this.park(handle, t, { why: "gateway" });
             } finally {
                 t.busy = false;
                 t.checking = null;
@@ -750,31 +779,35 @@ export class Autopay {
     // One look before the deadline, extending a sandbox that runs, was used and fits
     private async checkOnce(handle: string, t: Tracked): Promise<void> {
         const now = this.deps.now;
-        const status = await this.call("bugnet_status", { handle }, statusTimeoutMs).catch(
-            () => null,
-        );
+        const status = await this.call(
+            "bugnet_status",
+            { handle },
+            this.callMs(t, statusTimeoutMs),
+        ).catch(() => null);
         const s = status?.isError
             ? undefined
             : (status?.structuredContent as StatusView | undefined);
-        if (!s) return this.retry(handle, t, "gateway");
-        if (s.state !== "ready") {
+        if (!s) return this.retry(handle, t, { why: "gateway" });
+        if (ended.has(s.state)) {
             return this.stop(handle, t, { code: "not_running", state: String(s.state) });
         }
         const deadline = typeof s.deadline === "string" ? Date.parse(s.deadline) : NaN;
-        if (!Number.isFinite(deadline)) return this.retry(handle, t, "gateway");
+        if (s.state !== "ready" || !Number.isFinite(deadline)) {
+            return this.retry(handle, t, { why: "gateway" });
+        }
         t.deadline = deadline;
         this.deadlines.set(handle, deadline);
         if (deadline - now() > extendLeadMs + movedMs) {
             return this.schedule(handle, t, deadline - extendLeadMs);
         }
         if (t.stopped) return;
-        if (now() - t.lastUsed >= idleMs) return this.park(handle, t, "idle");
+        if (now() - t.lastUsed >= idleMs) return this.park(handle, t, { why: "idle" });
         const ext = pickExtension(s.extensions, s.packageId);
         if (ext === "lifetime") return this.stop(handle, t, { code: "lifetime" });
-        if (ext === null) return this.retry(handle, t, "no_offer");
+        if (ext === null) return this.retry(handle, t, { why: "no_offer" });
         const price = priceMicros(ext.priceUsd);
         if (price === null || price <= 0) {
-            return this.stop(handle, t, { code: "refused", detail: "the extension has no price" });
+            return this.retry(handle, t, { why: "refused", detail: "the extension has no price" });
         }
         const task = handleTask(handle);
         const floor = paidMinutes(s, deadline, now());
@@ -783,25 +816,25 @@ export class Autopay {
         try {
             pre = (await this.capHit(task, ask, floor)).hit;
         } catch {
-            const why: NotPaid = {
-                kind: "outcome",
-                outcome: { kind: "unavailable", reason: "autopay_ledger" },
-            };
-            return this.stop(handle, t, { code: "payment", why });
+            return this.retry(handle, t, { why: "ledger" });
         }
         if (pre) return this.stop(handle, t, { code: "cap", hit: pre });
-        if (this.extending(t, handle, ext.packageId)) return this.retry(handle, t, "busy");
+        if (this.extending(t, handle, ext.packageId)) return this.retry(handle, t, { why: "busy" });
+        if (this.left(t) < minLeftMs) return this.park(handle, t, { why: "late" });
         const args = { handle, packageId: ext.packageId, confirmPriceUsd: ext.priceUsd };
-        const first = await this.call("bugnet_extend", args, extendTimeoutMs).catch(() => null);
-        if (!first) return this.retry(handle, t, "gateway");
+        const first = await this.call("bugnet_extend", args, this.callMs(t, extendTimeoutMs)).catch(
+            () => null,
+        );
+        if (!first) return this.retry(handle, t, { why: "gateway" });
         const step = paymentStep("bugnet_extend", first);
         if (!step) {
             if (!first.isError) return this.extended(handle, t, first, { micros: 0, minutes: 0 });
             const detail = firstLine(first);
-            if (/longest time a sandbox can run/.test(detail)) {
+            const reason = (first.structuredContent as { reason?: unknown } | undefined)?.reason;
+            if (reason === "exceeds_lifetime" || /longest time a sandbox can run/.test(detail)) {
                 return this.stop(handle, t, { code: "lifetime" });
             }
-            return this.stop(handle, t, { code: "refused", detail });
+            return this.retry(handle, t, { why: "refused", detail });
         }
         await this.payAndRedeem(handle, t, args, first, step, { task, ask, floor, price });
     }
@@ -829,16 +862,11 @@ export class Autopay {
         const paidAsk = { micros: step.amountMicros, minutes: o.ask.minutes };
         const gate = await this.reserve(o.task, step.orderId, paidAsk, o.floor);
         if (gate.kind === "cap") return this.stop(handle, t, { code: "cap", hit: gate.hit });
-        if (gate.kind === "refused") {
-            const why: NotPaid = {
-                kind: "outcome",
-                outcome: { kind: "unavailable", reason: gate.reason },
-            };
-            return this.stop(handle, t, { code: "payment", why });
-        }
-        // A stop sent while the order was held means nothing is paid, and the hold goes back
-        if (t.stopped) {
+        if (gate.kind === "refused") return this.retry(handle, t, { why: "ledger" });
+        // A stop sent, or a deadline come close, while the order was held pays nothing
+        if (t.stopped || this.left(t) < minLeftMs) {
             await this.deps.tasks.settle(step.orderId, false).catch(() => {});
+            if (!t.stopped) this.park(handle, t, { why: "late" });
             return;
         }
         const { orders } = pay;
@@ -858,16 +886,26 @@ export class Autopay {
             orders.markPaid(step.orderId, "paid");
         }
         const redeemArgs = { ...args, orderId: step.orderId, claim: step.claim };
-        const again = await this.call("bugnet_extend", redeemArgs, extendTimeoutMs).catch(
-            () => null,
-        );
+        const again = await this.call(
+            "bugnet_extend",
+            redeemArgs,
+            this.callMs(t, extendTimeoutMs),
+        ).catch(() => null);
         if (again && !again.isError) {
             orders.drop(step.orderId);
             return this.extended(handle, t, again, paidAsk);
         }
         const refusal = (again?.structuredContent as { refusal?: unknown } | undefined)?.refusal;
-        if (typeof refusal === "string" && spentRefusals.has(refusal)) orders.drop(step.orderId);
         const detail = again ? firstLine(again) : "Bugnet's gateway did not answer";
+        // An order applied to no sandbox is refunded, so it is never offered for use again
+        const gone =
+            (typeof refusal === "string" && spentRefusals.has(refusal)) ||
+            /has ended/.test(detail) ||
+            this.left(t) <= 0;
+        if (gone) {
+            orders.drop(step.orderId);
+            return this.stop(handle, t, { code: "ended", step });
+        }
         return this.stop(handle, t, { code: "unconfirmed", step, detail });
     }
 
