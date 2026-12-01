@@ -70,17 +70,28 @@ it("keys a start by package and an extend by sandbox and package", () => {
     expect(orderKey("bugnet_status", { packageId: "small-10m" })).toBeNull();
 });
 
-it("keys a start by its window too, so a held order never buys a different one", () => {
-    const start = (minutes?: unknown) =>
+it("keys a start by the window it buys, as the gateway rounds it", () => {
+    const start = (minutes?: unknown, packageId = "small-10m") =>
         orderKey("bugnet_start", {
             quoteId: "q",
-            packageId: "small-10m",
+            packageId,
             ...(minutes === undefined ? {} : { minutes }),
         });
-    const keys = [start(), start(10), start(60), start("60"), start(null)];
-    expect(new Set(keys).size).toBe(keys.length);
+    // Absent, or anything up to the package's own minutes, buys the package's own 10
+    expect(start()).toBe("start\0small-10m");
+    for (const own of [10, 5, 1, 0, -3]) expect(start(own), String(own)).toBe(start());
+    // Other numbers round up to whole 10-minute blocks
+    expect(start(25)).toBe(start(30));
+    expect(start(30)).toBe("start\0small-10m\x0030");
+    expect(start(21)).toBe(start(30));
+    expect(start(20)).not.toBe(start(30));
     expect(start(60)).toBe("start\0small-10m\x0060");
-    expect(start(60)).toBe(start(60));
+    // A package's own minutes come from its id
+    expect(start(30, "gpu-a100-30m")).toBe("start\0gpu-a100-30m");
+    expect(start(31, "gpu-a100-30m")).toBe("start\0gpu-a100-30m\x0060");
+    // A value that is not a number keeps a key of its own
+    const odd = [start("60"), start(null), start(Number.NaN), start({ m: 60 })];
+    expect(new Set([...odd, start(), start(60)]).size).toBe(odd.length + 2);
     expect(
         orderKey("bugnet_extend", { handle: testHandle, packageId: "small-10m", minutes: 60 }),
     ).toBe(`extend\0${testHandle}\0small-10m`);

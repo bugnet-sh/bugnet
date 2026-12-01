@@ -1643,6 +1643,46 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(remote.calls[1]!.params.arguments).toEqual({ ...standInArgs, minutes: 60 });
     });
 
+    it.each([
+        ["no minutes and 10", undefined, 10],
+        ["25 and 30", 25, 30],
+    ] as const)("gives the order held for %s minutes to either", async (_n, first, second) => {
+        const remote = fakeRemote(handled);
+        const pay = devPay(testPayments(), null, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        const args = (minutes?: number) =>
+            minutes === undefined ? standInArgs : { ...standInArgs, minutes };
+        const one = await b.client.callTool({ name: "bugnet_start", arguments: args(first) });
+        const two = await b.client.callTool({ name: "bugnet_start", arguments: args(second) });
+        expect(remote.calls).toHaveLength(1);
+        expect(two.structuredContent).toEqual(one.structuredContent);
+    });
+
+    it("holds an order by the window the gateway says it buys", async () => {
+        // The gateway's own word on the window wins over the bridge's rounding of the argument
+        const remote = fakeRemote((p) =>
+            (p.arguments as { claim?: string }).claim === undefined
+                ? stepResult({ minutes: 30 })
+                : {
+                      content: [{ type: "text", text: "fine" }],
+                      structuredContent: { message: "fine" },
+                  },
+        );
+        const pay = devPay(testPayments(), null, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...standInArgs, minutes: 15 },
+        });
+        expect(pay.orders.heldFor(`${key}\x0030`)).toMatchObject({ orderId: standInOrder });
+        expect(pay.orders.heldFor(`${key}\x0020`)).toBeUndefined();
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...standInArgs, minutes: 30 },
+        });
+        expect(remote.calls).toHaveLength(1);
+    });
+
     it("gives a lasting pay refusal's order to a fresh start", async () => {
         const gw = await gateway(requirePayments());
         const payer = payingPayer(gw.payments, {

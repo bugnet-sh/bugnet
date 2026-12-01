@@ -12,6 +12,23 @@ export type UnpaidOutcome = "timeout" | "expired" | "closed" | "unknown_order";
 
 const states: readonly string[] = ["unpaid", "settling", "paid", "expired", "refunded", "review"];
 
+// A package's own minutes, read from its id such as small-10m, or 10 when it names none
+function ownMinutes(packageId: string): number {
+    const n = Number(/-(\d{1,4})m(?:-more)?$/.exec(packageId)?.[1] ?? 10);
+    return n > 0 ? n : 10;
+}
+
+// The paid window is part of a start's terms, keyed as the gateway rounds it to whole packages
+function windowPart(packageId: string, minutes: unknown): string {
+    if (minutes === undefined) return "";
+    // A value that is not a number buys nothing the bridge can name, so it keeps a key of its own
+    if (typeof minutes !== "number" || !Number.isFinite(minutes)) {
+        return `\0raw ${typeof minutes === "number" ? String(minutes) : JSON.stringify(minutes)}`;
+    }
+    const own = ownMinutes(packageId);
+    return minutes <= own ? "" : `\0${Math.ceil(minutes / own) * own}`;
+}
+
 export function orderKey(tool: string, args: Record<string, unknown>): string | null {
     const { handle, packageId } = args;
     if (tool === "bugnet_x402_budget") {
@@ -22,11 +39,7 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
             : null;
     }
     if (typeof packageId !== "string") return null;
-    if (tool === "bugnet_start") {
-        // The paid window is part of the order's terms, the package's own when minutes is absent
-        const window = args.minutes === undefined ? "" : `\0${JSON.stringify(args.minutes)}`;
-        return `start\0${packageId}${window}`;
-    }
+    if (tool === "bugnet_start") return `start\0${packageId}${windowPart(packageId, args.minutes)}`;
     if (tool === "bugnet_extend" && typeof handle === "string") {
         return `extend\0${handle}\0${packageId}`;
     }
