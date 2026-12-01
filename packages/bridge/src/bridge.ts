@@ -825,6 +825,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const mine = noteStarted(req, result, deps.started, relayed);
         if (deps.autopay) {
             deps.autopay.observe(req.params.name, { ...req.params.arguments }, result);
+            await deps.autopay.tieStart(req.params.name, result);
             if (mine !== null) await deps.autopay.started(mine, result);
         }
         return withoutEnvelope(result) as CallToolResult | InputRequiredResult;

@@ -123,6 +123,20 @@ describe("the task ledger", () => {
         expect(await ledger.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
     });
 
+    it("marks a sandbox whose start could not be tied, for good and as a full task", async () => {
+        const ledger = new TaskLedger({ dir: tasks });
+        expect(await ledger.untied(handle)).toBe(false);
+        await ledger.markUntied(handle);
+        await ledger.markUntied(handle);
+        expect(await new TaskLedger({ dir: tasks }).untied(handle)).toBe(true);
+        expect(await ledger.untied(other)).toBe(false);
+        const totals = await ledger.totals(handleTask(handle));
+        expect(totals.micros).toBeGreaterThanOrEqual(20_000_000);
+        expect(
+            await ledger.claim(handleTask(handle), "ord_a", { micros: 1, minutes: 0 }, caps),
+        ).toEqual(expect.objectContaining({ kind: "over" }));
+    });
+
     it("counts a file it cannot read as a full task, so nothing more is paid", async () => {
         const ledger = new TaskLedger({ dir: tasks });
         const task = handleTask(handle);

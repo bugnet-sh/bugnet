@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { testConfig } from "@bugnet/gateway/testing";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
     Autopay,
     extendLeadMs,
@@ -268,6 +268,8 @@ function fakePayer(remote: StandIn): FakePayer {
     return p;
 }
 
+const caps = { micros: 5_000_000, minutes: 240 };
+
 const defaults: AutopaySettings = {
     taskMicros: 5_000_000,
     taskMinutes: 240,
@@ -339,10 +341,9 @@ function build(
 
 async function started(over: Parameters<typeof build>[0] = {}): Promise<Setup> {
     const s = build(over);
-    await s.autopay.started(
-        handle,
-        ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) }),
-    );
+    const result = ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) });
+    await s.autopay.tieStart("bugnet_start", result);
+    await s.autopay.started(handle, result);
     return s;
 }
 
@@ -515,10 +516,9 @@ describe("auto-extend", () => {
             { micros: 20_000, minutes: 60 },
             { micros: 5_000_000, minutes: 240 },
         );
-        await s.autopay.started(
-            handle,
-            ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) }),
-        );
+        const result = ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) });
+        await s.autopay.tieStart("bugnet_start", result);
+        await s.autopay.started(handle, result);
         expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 20_000, minutes: 60 });
         await s.clock.advance(7 * minute, s.autopay);
         expect(s.payer.calls).toEqual([]);
@@ -1059,6 +1059,48 @@ describe("the bridge under autopay", () => {
             },
         );
         expect(theirs).toEqual({ kind: "refused", reason: "autopay_not_owned" });
+    });
+
+    it("ties a start redeemed after a restart to its sandbox's task", async () => {
+        const s = build();
+        // The bridge before the restart paid ord_x with the key and never saw it redeemed
+        await s.tasks.claim(orderTask("ord_x"), "ord_x", { micros: 50_000, minutes: 10 }, caps);
+        s.remote.orders.set("ord_x", { paid: true, applied: false, kind: "start" });
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", orderId: "ord_x", claim },
+        });
+        expect((r.structuredContent as { handle: string }).handle).toBe(handle);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 50_000, minutes: 10 });
+        expect(await s.tasks.totals(orderTask("ord_x"))).toEqual({ micros: 0, minutes: 0 });
+    });
+
+    it("never autopays or extends a sandbox whose start could not join its task", async () => {
+        const s = build();
+        vi.spyOn(s.tasks, "tie").mockRejectedValue(new Error("EIO"));
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        expect((r.structuredContent as { handle: string }).handle).toBe(handle);
+        expect(s.payer.calls).toHaveLength(1);
+        await s.clock.advance(30 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_start", "bugnet_start"]);
+        const ext = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(s.payer.calls).toHaveLength(1);
+        expect(text(ext).split("\n")[0]).toBe(
+            "The wallet on this computer did not pay: autopay could not read or write its " +
+                "task ledger in ~/.config/bugnet/tasks.",
+        );
+        // The mark outlives this process, and the task counts as full
+        expect(await s.tasks.untied(handle)).toBe(true);
+        expect((await s.tasks.totals(handleTask(handle))).micros).toBeGreaterThanOrEqual(5e6);
+        expect(s.lines.join("")).toContain('"msg":"autopay task not tied"');
     });
 
     it("checks the daily cap before the key signs", async () => {

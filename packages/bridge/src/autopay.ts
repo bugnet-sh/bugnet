@@ -235,6 +235,8 @@ export class Autopay {
     // Sandboxes this bridge started under autopay, and start orders it opened itself
     private readonly owned = new Set<string>();
     private readonly openedOrders = new Set<string>();
+    // Sandboxes whose start could not join their task, which autopay never pays for again
+    private readonly untiedHandles = new Set<string>();
 
     constructor(deps: AutopayDeps) {
         this.deps = deps;
@@ -295,18 +297,33 @@ export class Autopay {
         return this.openedOrders.has(orderId);
     }
 
-    // A sandbox this bridge started, whose start order joins its task and which auto-extend watches
+    // Any start that named its sandbox joins the sandbox's task, whoever started it, so a restart
+    // or another bridge never resets the budget, and a failed tie fails closed for that sandbox
+    async tieStart(tool: string, result: RemoteResult): Promise<void> {
+        if (tool !== "bugnet_start" && tool !== "bugnet_redeem") return;
+        if (isInputRequiredResult(result) || (result as CallToolResult).isError) return;
+        const sc = (result as CallToolResult).structuredContent as
+            { orderId?: unknown; handle?: unknown } | undefined;
+        if (typeof sc?.orderId !== "string" || !isHandle(sc.handle)) return;
+        const handle = sc.handle;
+        try {
+            await this.deps.tasks.tie(sc.orderId, handle);
+        } catch {
+            this.untiedHandles.add(handle);
+            this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
+            await this.deps.tasks.markUntied(handle).catch(() => {
+                this.deps.log.warn("autopay untied mark not kept", { handle: handleTag(handle) });
+            });
+        }
+    }
+
+    // A sandbox this bridge started, which auto-extend watches unless its start was not tied
     async started(handle: string, result: RemoteResult): Promise<void> {
         if (isInputRequiredResult(result)) return;
         this.owned.add(handle);
         const sc = (result as CallToolResult).structuredContent as
-            { orderId?: unknown; deadline?: unknown } | undefined;
-        if (typeof sc?.orderId === "string") {
-            await this.deps.tasks.tie(sc.orderId, handle).catch(() => {
-                this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
-            });
-        }
-        if (this.tracked.has(handle)) return;
+            { deadline?: unknown } | undefined;
+        if (this.untiedHandles.has(handle) || this.tracked.has(handle)) return;
         const deadline = typeof sc?.deadline === "string" ? Date.parse(sc.deadline) : NaN;
         const t: Tracked = {
             deadline: Number.isFinite(deadline) ? deadline : null,
@@ -347,6 +364,9 @@ export class Autopay {
         // An injected handle or order would otherwise spend the user's money with no click
         const own = handle === null ? this.openedOrders.has(step.orderId) : this.owned.has(handle);
         if (!own) return { kind: "refused", reason: "autopay_not_owned" };
+        if (handle !== null && (await this.isUntied(handle))) {
+            return { kind: "refused", reason: "autopay_ledger" };
+        }
         const minutes = orderMinutes(tool, args, result);
         if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
         const task = handle === null ? orderTask(step.orderId) : handleTask(handle);
@@ -385,6 +405,11 @@ export class Autopay {
             ...(today !== undefined ? { today } : {}),
         };
         return this.capLines(hit, step, handle);
+    }
+
+    private async isUntied(handle: string): Promise<boolean> {
+        if (this.untiedHandles.has(handle)) return true;
+        return this.deps.tasks.untied(handle).catch(() => true);
     }
 
     rememberCap(orderId: string, lines: readonly string[]): void {

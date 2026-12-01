@@ -7,6 +7,7 @@ import { dailyCeilingUsd, taskHoursCeiling } from "./config.ts";
 import {
     checkOrder,
     claimFile,
+    create,
     entryName,
     isMissing,
     LedgerError,
@@ -54,6 +55,8 @@ interface Entry {
 // Longer than any task may keep a sandbox, so a live task is never dropped
 export const taskRetentionMs = 48 * 3_600_000;
 const sweepEveryMs = 3_600_000;
+// A sandbox whose start never joined its task, so autopay pays nothing more for it
+const untiedName = "untied";
 // A file that cannot be read is a whole task, so nothing more is paid for it
 const unreadable: TaskTotals = {
     micros: dailyCeilingUsd * 1_000_000,
@@ -139,8 +142,8 @@ export class TaskLedger {
         }
         const sum = { micros: 0, minutes: 0 };
         for (const name of names) {
-            if (!entryName.test(name)) continue;
-            const e = await readEntry(folder, name, parse);
+            if (!entryName.test(name) && name !== untiedName) continue;
+            const e = name === untiedName ? "unreadable" : await readEntry(folder, name, parse);
             const t = e === "unreadable" ? unreadable : (e ?? { micros: 0, minutes: 0 });
             sum.micros += t.micros;
             sum.minutes += t.minutes;
@@ -213,6 +216,28 @@ export class TaskLedger {
         this.mine.delete(orderId);
         const body = spent ? this.body(orderId, held, "spent") : null;
         await settleFile(join(this.dir, held.task), orderId, body);
+    }
+
+    // Kept beside the task's orders, so the mark outlives the process that could not tie
+    async markUntied(handle: string): Promise<void> {
+        const folder = await this.folder(handleTask(handle));
+        try {
+            await create(join(folder, untiedName), untiedName);
+        } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw new LedgerError("ledger_io");
+        }
+        await syncFolder(folder).catch(() => {});
+    }
+
+    // Any doubt reads as marked
+    async untied(handle: string): Promise<boolean> {
+        const path = join(this.dir, handleTask(handle), untiedName);
+        try {
+            await lstat(path);
+            return true;
+        } catch (e) {
+            return !isMissing(e);
+        }
     }
 
     // Moves a start order from its order's task to its sandbox's, once the start named a handle
