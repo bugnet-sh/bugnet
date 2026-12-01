@@ -26,6 +26,7 @@ import { Client, type ElicitResult } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { buildBridgeServer, type BridgeDeps, type BridgePay } from "../bridge.ts";
+import { legacyForClaudeCode } from "../era.ts";
 import { stderrLog, type Log } from "../log.ts";
 import { PaidOrders, type PublicOrderState } from "../orders.ts";
 import type { OrderPayer, PayOutcome, PaymentStep } from "../pay.ts";
@@ -307,7 +308,9 @@ export async function connectBridge(setup: BridgeSetup): Promise<ConnectedBridge
         ...setup.deps,
     };
     const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
-    const handle = serveStdio(() => buildBridgeServer(deps), { transport: serverSide });
+    const handle = serveStdio(() => buildBridgeServer(deps), {
+        transport: legacyForClaudeCode(serverSide),
+    });
     const prompts: string[] = [];
     const urls: string[] = [];
     const client = new Client(

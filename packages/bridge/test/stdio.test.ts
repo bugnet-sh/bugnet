@@ -69,6 +69,31 @@ describe.each(["sources", "bundle", ...(process.env.BUGNET_BRIDGE_BIN ? ["given"
             expect(bad.stderr).toMatch(/^bugnet-mcp: /);
         });
 
+        it("serves Claude Code on the 2025 protocol, where its URL prompts close", async () => {
+            const transport = new StdioClientTransport({
+                command: node,
+                args: [bin(), "--gateway", gateway.url, "--config", join(dir, "mcp.toml")],
+                cwd: dir,
+                stderr: "pipe",
+            });
+            const client = new Client(
+                { name: "claude-code", version: "2.1.327" },
+                {
+                    capabilities: { elicitation: { form: {}, url: {} } },
+                    versionNegotiation: { mode: "auto" },
+                },
+            );
+            await client.connect(transport);
+            try {
+                expect(client.getProtocolEra()).toBe("legacy");
+                expect(client.getNegotiatedProtocolVersion()).toBe("2025-11-25");
+                const { tools } = await client.listTools();
+                expect(tools.map((t) => t.name)).toContain("bugnet_start");
+            } finally {
+                await client.close();
+            }
+        });
+
         for (const era of ["legacy", "modern"] as const) {
             // A release pins only the deploy's box keys, so the fake route's development key fails
             it(

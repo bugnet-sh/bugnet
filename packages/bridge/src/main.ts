@@ -1,9 +1,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pinnedKeys } from "@bugnet/seal";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { buildBridgeServer, version } from "./bridge.ts";
 import { type Command, ConfigError, loadCommand, paymentOrigin, usage } from "./config.ts";
+import { legacyForClaudeCode } from "./era.ts";
 import { bugnetDir, keySigner, runKeyCommand } from "./keyfile.ts";
 import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { type Log, stderrLog } from "./log.ts";
@@ -116,7 +117,10 @@ async function main(): Promise<number> {
                     status: (id, signal) => orderStatus(origin, id, signal),
                 },
             }),
-        { onerror: (e) => log.warn("mcp error", { err: e.message }) },
+        {
+            transport: legacyForClaudeCode(new StdioServerTransport()),
+            onerror: (e) => log.warn("mcp error", { err: e.message }),
+        },
     );
     log.info("bridge serving", { gateway: s.gateway_url, version });
     return -1;
