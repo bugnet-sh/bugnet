@@ -152,6 +152,16 @@ function movedNothing(o: PayOutcome): boolean {
 // Read afresh each time, since a check ends and clears it while a caller waits
 const running = (t: { checking: Promise<void> | null }): Promise<void> | null => t.checking;
 
+type Untie = "autopay_ledger" | "autopay_terms";
+
+// The tools whose results name an order the gateway applied
+const counted: ReadonlySet<string> = new Set([
+    "bugnet_start",
+    "bugnet_extend",
+    "bugnet_x402_budget",
+    "bugnet_redeem",
+]);
+
 // The key's refusals of the order itself, which no later try of the same terms passes
 const lasting: ReadonlySet<string> = new Set([
     "key_pay_to",
@@ -232,7 +242,8 @@ type Stop =
     | { code: "review"; step: PaymentStep }
     | { code: "gone"; text: string }
     | { code: "ended"; step: PaymentStep }
-    | { code: "refunded"; step: PaymentStep; detail: string };
+    | { code: "refunded"; step: PaymentStep; detail: string }
+    | { code: "terms" };
 
 // Ends auto-extend for this deadline only, never for good
 type Park =
@@ -272,7 +283,7 @@ export class Autopay {
     // Sandboxes this bridge started under autopay, whose extensions and allowances it may pay
     private readonly owned = new Set<string>();
     // Sandboxes whose start could not join their task, which autopay never pays for again
-    private readonly untiedHandles = new Set<string>();
+    private readonly untiedHandles = new Map<string, Untie>();
 
     constructor(deps: AutopayDeps) {
         this.deps = deps;
@@ -336,7 +347,7 @@ export class Autopay {
         try {
             await this.deps.tasks.tie(sc.orderId, handle);
         } catch {
-            await this.untie(handle);
+            await this.untie(handle, "autopay_ledger");
         }
     }
 
@@ -347,52 +358,53 @@ export class Autopay {
         result: RemoteResult,
         adopted: string | null,
     ): Promise<void> {
+        if (!counted.has(tool)) return;
         if (isInputRequiredResult(result) || (result as CallToolResult).isError) return;
         const sc = (result as CallToolResult).structuredContent as
             { orderId?: unknown; handle?: unknown } | undefined;
-        const orderId =
-            typeof sc?.orderId === "string"
-                ? sc.orderId
-                : typeof args.orderId === "string"
-                  ? args.orderId
-                  : null;
+        // Only the gateway names the order it applied, never an argument the agent passed
+        const orderId = typeof sc?.orderId === "string" ? sc.orderId : null;
         const named = isHandle(args.handle) ? args.handle : isHandle(sc?.handle) ? sc.handle : null;
         const handle = adopted ?? (named !== null && this.owned.has(named) ? named : null);
         if (orderId === null || handle === null) return;
+        await this.countOrder(handle, orderId);
+    }
+
+    // The one rule for an order applied to a sandbox of this bridge, whoever paid it
+    private async countOrder(handle: string, orderId: string, known?: TaskTotals): Promise<void> {
         const task = handleTask(handle);
         try {
-            if (await this.deps.tasks.has(task, orderId)) return;
-            const terms = this.deps.pay.orders.terms(orderId);
-            if (terms === undefined || terms.minutes === null) return this.untie(handle);
-            await this.deps.tasks.record(task, orderId, {
-                micros: terms.micros,
-                minutes: terms.minutes,
-            });
+            if ((await this.deps.tasks.has(task, orderId)) === true) return;
+            const noted = this.deps.pay.orders.terms(orderId);
+            const terms =
+                known ??
+                (noted && noted.minutes !== null
+                    ? { micros: noted.micros, minutes: noted.minutes }
+                    : undefined);
+            if (terms === undefined) return this.untie(handle, "autopay_terms");
+            if (!(await this.deps.tasks.record(task, orderId, terms))) return;
             this.deps.log.info("autopay counted a payment it did not make", {
                 handle: handleTag(handle),
                 orderId,
                 micros: terms.micros,
             });
         } catch {
-            await this.untie(handle);
+            await this.untie(handle, "autopay_ledger");
         }
     }
 
     // A sandbox whose spend cannot be told is never tracked or autopaid again
-    private async untie(handle: string): Promise<void> {
-        this.untiedHandles.add(handle);
-        this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
+    private async untie(handle: string, why: Untie): Promise<void> {
+        this.untiedHandles.set(handle, why);
+        this.deps.log.warn("autopay task not tied", { handle: handleTag(handle), reason: why });
         await this.deps.tasks.markUntied(handle).catch(() => {
             this.deps.log.warn("autopay untied mark not kept", { handle: handleTag(handle) });
         });
         const t = this.tracked.get(handle);
-        if (t) {
-            const why: NotPaid = {
-                kind: "outcome",
-                outcome: { kind: "unavailable", reason: "autopay_ledger" },
-            };
-            this.stop(handle, t, { code: "payment", why });
-        }
+        if (!t) return;
+        if (why === "autopay_terms") return this.stop(handle, t, { code: "terms" });
+        const outcome = { kind: "unavailable" as const, reason: why };
+        this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
     }
 
     // A sandbox this bridge started, which auto-extend watches unless its start was not tied
@@ -445,9 +457,8 @@ export class Autopay {
         const own =
             handle === null ? this.deps.pay.orders.isOwn(step.orderId) : this.owned.has(handle);
         if (!own) return { kind: "refused", reason: "autopay_not_owned" };
-        if (handle !== null && (await this.isUntied(handle))) {
-            return { kind: "refused", reason: "autopay_ledger" };
-        }
+        const untied = handle === null ? null : await this.isUntied(handle);
+        if (untied !== null) return { kind: "refused", reason: untied };
         // Time paid by hand never reached the ledger, so the sandbox's own paid time counts too
         let floor = 0;
         let listed: number | undefined;
@@ -498,9 +509,11 @@ export class Autopay {
         return this.capLines(hit, step, handle);
     }
 
-    private async isUntied(handle: string): Promise<boolean> {
-        if (this.untiedHandles.has(handle)) return true;
-        return this.deps.tasks.untied(handle).catch(() => true);
+    private async isUntied(handle: string): Promise<Untie | null> {
+        const known = this.untiedHandles.get(handle);
+        if (known !== undefined) return known;
+        const marked = await this.deps.tasks.untied(handle).catch(() => true);
+        return marked ? "autopay_ledger" : null;
     }
 
     rememberCap(orderId: string, lines: readonly string[]): void {
@@ -726,6 +739,11 @@ export class Autopay {
                 line =
                     `${head}: it paid order ${why.step.orderId} for more time, but the sandbox ` +
                     `ended first.${spentOrderText(why.step)}`;
+                break;
+            case "terms":
+                line =
+                    "Autopay could not tell what an order paid by hand cost, so it stopped " +
+                    `paying for this sandbox.${this.endsAt(t)}`;
                 break;
             case "refunded":
                 line =
@@ -1002,6 +1020,8 @@ export class Autopay {
         }
         const { orders } = pay;
         orders.see(orderKey("bugnet_extend", args), step);
+        // So a hand payment of this order at its link is counted at its own price
+        orders.noteTerms(step.orderId, paidAsk);
         orders.markTried(step.orderId);
         const flight: Promise<PayOutcome> = pay.payer
             ? pay.payer
@@ -1036,6 +1056,7 @@ export class Autopay {
         ).catch(() => null);
         if (again && !again.isError) {
             orders.drop(step.orderId);
+            await this.countOrder(handle, step.orderId, paidAsk);
             return this.extended(handle, t, again, paidAsk);
         }
         // No answer in time may still have applied it, so the paid order stays held for the agent

@@ -45,6 +45,12 @@ function outcomeCause(outcome: NotPaid & { kind: "outcome" }): string {
         if (reason === "autopay_task")
             return "autopay could not tell which sandbox the order is for";
         if (reason === "autopay_status") return "autopay could not read the sandbox's paid time";
+        if (reason === "autopay_terms") {
+            return (
+                "autopay could not tell what an order paid by hand cost, so it stopped paying " +
+                "for this sandbox"
+            );
+        }
         if (reason === "autopay_not_owned") {
             return "autopay pays only for sandboxes this bridge started";
         }

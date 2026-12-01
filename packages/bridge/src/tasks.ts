@@ -219,25 +219,27 @@ export class TaskLedger {
     }
 
     // An unreadable entry counts as present, so a payment is never recorded twice
-    async has(task: string, orderId: string): Promise<boolean> {
+    // Unreadable is its own answer, since a read that failed once says nothing of the entry
+    async has(task: string, orderId: string): Promise<boolean | "unreadable"> {
         checkTask(task);
         checkOrder(orderId);
         const e = await readEntry(join(this.dir, task), nameOf(orderId), parse);
-        return e !== null;
+        return e === "unreadable" ? e : e !== null;
     }
 
     // A payment autopay did not make, such as one by hand at the link, still counts in full
-    async record(task: string, orderId: string, add: TaskTotals): Promise<void> {
+    async record(task: string, orderId: string, add: TaskTotals): Promise<boolean> {
         checkOrder(orderId);
         checkAmount(add);
         const folder = await this.folder(task);
-        await claimFile(
+        const c = await claimFile(
             folder,
             orderId,
             this.body(orderId, add, "spent"),
             () => this.sum(folder),
             () => false,
         );
+        return c.kind === "reserved";
     }
 
     // Kept beside the task's orders, so the mark outlives the process that could not tie

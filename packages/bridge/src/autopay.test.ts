@@ -1892,6 +1892,133 @@ describe("the bridge under autopay", () => {
         expect(names(s).filter((n) => n === "bugnet_status")).toEqual([]);
     });
 
+    const ext = { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" };
+
+    it.each([
+        ["a paid-time read that failed", "status"],
+        ["a key refusal that moved nothing", "key"],
+    ] as const)(
+        "counts an extension paid by hand after %s when auto-extend applies it",
+        async (_n, how) => {
+            const s = await started({ settings: { taskMicros: 6_000 } });
+            const b = await bridgeWith(s);
+            if (how === "status") s.remote.statusFails = 1;
+            else s.payer.outcome = { kind: "unavailable", reason: "key_unreachable" };
+            const r = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+            expect(text(r)).toContain(
+                how === "status"
+                    ? "autopay could not read the sandbox's paid time"
+                    : "key_unreachable",
+            );
+            expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+            // The user pays the held order by hand, and the agent never redeems it
+            s.remote.orders.get("ord_extend1")!.paid = true;
+            const paidByKey = s.payer.calls.length;
+            await s.clock.advance(checkAt, s.autopay);
+            expect(s.box.deadline).toBe(testNow + 20 * minute);
+            expect(await s.tasks.totals(handleTask(handle))).toEqual({
+                micros: morePrice,
+                minutes: 10,
+            });
+            expect(s.autopay.takeNotes(handle)).toEqual([
+                "Autopay extended this sandbox by 10 min for $0.003355 (task: $0.003355 of " +
+                    "$0.006 spent).",
+            ]);
+            s.autopay.touch(handle);
+            await s.clock.advance(10 * minute, s.autopay);
+            expect(s.payer.calls).toHaveLength(paidByKey);
+            expect(s.autopay.takeNotes(handle)[0]).toContain("would pass task_usd ($0.006)");
+        },
+    );
+
+    it("counts an order autopay opened and the user then paid by hand, without untying", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unavailable", reason: "key_daily_cap" };
+        s.today.micros = 4_990_000;
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("would pass daily_usd");
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        const r = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+        expect(r.isError).toBeFalsy();
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+        expect(await s.tasks.untied(handle)).toBe(false);
+    });
+
+    it("records a hand payment whose ledger entry could not be read, and unties one it cannot price", async () => {
+        const s = await started();
+        s.pay.orders.noteTerms("ord_hand", { micros: morePrice, minutes: 10 });
+        const read = vi.spyOn(s.tasks, "has").mockResolvedValueOnce("unreadable");
+        await s.autopay.countPaid("bugnet_extend", { handle }, ok({ orderId: "ord_hand" }), null);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+        expect(await s.tasks.untied(handle)).toBe(false);
+        read.mockResolvedValueOnce("unreadable");
+        await s.autopay.countPaid("bugnet_extend", { handle }, ok({ orderId: "ord_nobody" }), null);
+        expect(await s.tasks.untied(handle)).toBe(true);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay could not tell what an order paid by hand cost, so it stopped paying for " +
+                `this sandbox. It ends at ${iso(testNow + 10 * minute)}.`,
+        ]);
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+        expect(text(r)).toContain(
+            "autopay could not tell what an order paid by hand cost, so it stopped paying for " +
+                "this sandbox",
+        );
+    });
+
+    it("never records again an extension autopay paid, when the agent redeems it after an unsure answer", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unknown", by: "key" };
+        s.page.answer = () => "throw";
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("cannot tell yet");
+        s.page.answer = undefined;
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        const record = vi.spyOn(s.tasks, "record");
+        const r = await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+        expect(r.isError).toBeFalsy();
+        expect(record).not.toHaveBeenCalled();
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+        expect(await s.tasks.untied(handle)).toBe(false);
+        expect(s.lines.join("")).not.toContain("counted a payment it did not make");
+    });
+
+    it("never records again a start autopay paid, once the sandbox is adopted", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const record = vi.spyOn(s.tasks, "record");
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        expect(record).not.toHaveBeenCalled();
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 50_000, minutes: 10 });
+    });
+
+    it("never counts or unties on an order id a free tool was handed", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        await b.client.callTool({
+            name: "bugnet_status",
+            arguments: { handle, orderId: "ord_planted" },
+        });
+        expect(await s.tasks.untied(handle)).toBe(false);
+        s.autopay.touch(handle);
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
     it("pays a start order it opened itself when the agent names it again", async () => {
         const s = build();
         const b = await bridgeWith(s);

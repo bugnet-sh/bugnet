@@ -135,6 +135,10 @@ describe("the task ledger", () => {
         await ledger.record(task, "ord_hand", { micros: 50_000, minutes: 10 });
         await ledger.record(task, "ord_hand", { micros: 50_000, minutes: 10 });
         expect(await ledger.has(task, "ord_hand")).toBe(true);
+        // An entry that cannot be read is neither there nor absent
+        const odd = handleTask(other);
+        await mkdir(join(tasks, odd, hash("ord_odd")), { recursive: true, mode: 0o700 });
+        expect(await ledger.has(odd, "ord_odd")).toBe("unreadable");
         expect(await new TaskLedger({ dir: tasks }).totals(task)).toEqual({
             micros: 50_000,
             minutes: 10,
