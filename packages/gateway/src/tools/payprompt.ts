@@ -11,6 +11,11 @@ import { withProgress, type Deps } from "./common.ts";
 export const payLookMs = 3_000;
 // What one look at the order may take, after which the next look tries again
 const lookMs = 10_000;
+// Payments' unpaid_ttl and unpaid_allowance_order_ttl, which its answers do not carry
+const orderLifeMs = 15 * 60_000;
+const allowanceOrderLifeMs = 5 * 60_000;
+// Over one tool budget, so the looks after the prompt closes still find the order open
+export const expiryMarginMs = 60_000;
 
 // The amount of the first x402 option, read without trusting the payload's shape
 function stepPrice(r: AwaitingPayment): string | null {
@@ -37,10 +42,24 @@ const purposes: Readonly<Record<OrderKind, string>> = {
     allowance: "to fund x402 calls in your Bugnet sandbox",
 };
 
-// The prompt's words for the order, from the tool that made it or Payments' own kind
-function purpose(order: AwaitingPayment, kind: OrderKind | null): string {
-    const k = kind ?? order.kind;
-    return k !== undefined && Object.hasOwn(purposes, k) ? purposes[k] : "for your Bugnet sandbox";
+// Payments' word on what the order buys, the calling tool's only when Payments sends none
+export function orderKind(order: AwaitingPayment, kind: OrderKind | null): OrderKind | null {
+    const k: unknown = order.kind ?? kind;
+    return typeof k === "string" && Object.hasOwn(purposes, k) ? (k as OrderKind) : null;
+}
+
+export function promptMessage(order: AwaitingPayment, kind: OrderKind | null): string {
+    const price = stepPrice(order);
+    const k = orderKind(order, kind);
+    const what = k ? purposes[k] : "for your Bugnet sandbox";
+    return `Pay ${price ? `${price} USDC` : "in USDC"} ${what}`;
+}
+
+// An order that carries an allowance lives the shorter life, as may one whose allowance is unknown
+export function orderLife(order: AwaitingPayment, kind: OrderKind | null): number {
+    const k = orderKind(order, kind);
+    const plain = k === "extend" || (k === "start" && order.allowanceMicros === 0);
+    return plain ? orderLifeMs : allowanceOrderLifeMs;
 }
 
 function awaitingPayment(order: OrderResult): boolean {
@@ -56,18 +75,12 @@ function trustUrlPrompts(server: McpServer): void {
     s._clientCapabilities = { ...s._clientCapabilities, elicitation: { url: {} } };
 }
 
-function showPrompt(ctx: ServerContext, order: AwaitingPayment, id: string, why: string): void {
-    const price = stepPrice(order);
+function showPrompt(ctx: ServerContext, order: AwaitingPayment, id: string, message: string): void {
     // The answer goes to another stateless call, so only the payment itself is waited on
     ctx.mcpReq
         .send({
             method: "elicitation/create",
-            params: {
-                mode: "url",
-                elicitationId: id,
-                url: order.payUrl,
-                message: `Pay ${price ? `${price} USDC` : "in USDC"} ${why}`,
-            },
+            params: { mode: "url", elicitationId: id, url: order.payUrl, message },
         })
         .catch(() => {});
 }
@@ -92,10 +105,11 @@ export async function waitWithPrompt(
     claim: string,
     kind: OrderKind | null,
 ): Promise<OrderResult> {
-    const wait = deps.config.limits.pay_wait;
+    // The wait ends before the order lapses, which an unknown age can only bound from above
+    const wait = Math.min(deps.config.limits.pay_wait, orderLife(order, kind) - expiryMarginMs);
     extendToolCall(wait + deps.config.limits.tool_budget);
     const id = promptId(order.orderId);
-    showPrompt(ctx, order, id, purpose(order, kind));
+    showPrompt(ctx, order, id, promptMessage(order, kind));
     const until = deps.now() + wait;
     const pause =
         deps.sleep ??

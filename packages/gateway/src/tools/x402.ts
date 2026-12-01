@@ -287,7 +287,7 @@ async function paidRetryOrder(c: BudgetCall, retry: PaidRetry): Promise<Applied 
 // The allowance is enabled from the paid order, as a paid retry by claim enables it
 function withPrompt(c: BudgetCall, order: AwaitingPayment, claim: string): Promise<CallToolResult> {
     const args = { orderId: order.orderId, claim, handle: c.args.handle };
-    return redeemWithPrompt(c.deps, c.server, c.ctx, order, args, "allowance");
+    return redeemWithPrompt(c.deps, c.server, c.ctx, order, args, budgetTool);
 }
 
 // A carried payment may be a resend Payments already settled, so it gets the paid-order text

@@ -844,7 +844,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                             ctx,
                             order,
                             { orderId: order.orderId, claim: held, quoteId: args.quoteId },
-                            "start",
+                            "bugnet_start",
                         );
                     }
                     return paymentRequiredResult(order, {

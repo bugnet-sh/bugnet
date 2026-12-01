@@ -245,8 +245,16 @@ describe("bugnet_redeem", () => {
             claim: "C".repeat(43),
         });
         expect(r.text).toBe(
-            "redeem: the payment for order ord_s is still confirming. Call again with the same " +
-                "orderId and claim, and do not pay again. Retry after 2 s.",
+            "redeem: the payment for order ord_s is still confirming. Call bugnet_redeem with " +
+                `orderId "ord_s" and claim "${"C".repeat(43)}", and do not pay again. Retry ` +
+                "after 2 s.",
+        );
+        expect(r.structured).toEqual(
+            expect.objectContaining({
+                orderId: "ord_s",
+                claim: "C".repeat(43),
+                refusal: "settling",
+            }),
         );
     });
 
@@ -374,21 +382,18 @@ describe("bugnet_redeem while the order waits for its payment", () => {
             const extra = kind === "start" ? { quoteId } : { handle: testHandle };
             const r = await callTool(client, "bugnet_redeem", { orderId, claim, ...extra });
             expect(r.isError).toBe(true);
-            const [, line, guide] = r.text.split("\n");
             const price = kind === "start" ? "$0.25" : "$0.04";
-            expect(line).toBe(`Pay ${price} USDC here: http://127.0.0.1:8787/o/${orderId}`);
-            expect(guide).toBe(
-                `Order ${orderId} is not paid yet, and a payment can take a few seconds to ` +
-                    "confirm. Write the line above, exactly as it is, in your reply to the user " +
-                    "before your next tool call, since the user sees your text, not tool " +
-                    "results. The link opens a page where the user pays with a Solana wallet " +
-                    "holding USDC. Then, in the same turn and without waiting for the user, call " +
-                    `bugnet_redeem with orderId and claim (orderId "${orderId}", claim ` +
-                    `"${claim}"${kind === "start" ? `, quoteId "${quoteId}")` : " and this sandbox's handle)"}. ` +
-                    "It waits for the payment and goes on once it lands; if it answers that the " +
-                    "order is not paid yet, call it again, for up to 10 minutes in all. The x402 " +
-                    "maxTimeoutSeconds limits a wallet's signed payment, not the user's time to pay.",
-            );
+            const named =
+                kind === "start"
+                    ? `(orderId "${orderId}", claim "${claim}", quoteId "${quoteId}")`
+                    : `(orderId "${orderId}", claim "${claim}" and this sandbox's handle)`;
+            expect(r.text.split("\n").slice(1)).toEqual([
+                "Reply to the user now, as text, with exactly this line:",
+                `Pay ${price} USDC here: http://127.0.0.1:8787/o/${orderId}`,
+                `Then, in the same turn, call bugnet_redeem again with orderId and claim ${named}. ` +
+                    "It waits for the payment, for up to 10 minutes in all.",
+                `Order ${orderId} is not paid yet, and a payment can take a few seconds to confirm.`,
+            ]);
             // A sandbox start keeps 12 s and an extension 20 s, each after a 5 s look
             expect(sleeps).toEqual(Array(pauses).fill(5_000));
             const sent =
@@ -493,8 +498,9 @@ describe("bugnet_redeem while the order waits for its payment", () => {
 });
 
 describe("bugnet_redeem when Payments cannot answer", () => {
-    const unchecked = (id: string) =>
-        `redeem: Bugnet could not check order ${id} right now. Call bugnet_redeem again with orderId and claim in a minute, and do not pay again.`;
+    // The claim is named, since a call after a pay prompt never showed it to the agent
+    const unchecked = (call: string) =>
+        `redeem: Bugnet could not check order ord_r right now. Call ${call} in a minute, and do not pay again.`;
     const failures: unknown[] = [
         new Error("down"),
         new DOMException("timed out", "TimeoutError"),
@@ -510,15 +516,26 @@ describe("bugnet_redeem when Payments cannot answer", () => {
                 {},
                 testPayments(() => Promise.reject(err)),
             );
-            for (const extra of [{ quoteId: quote(deps) }, { handle: testHandle }, {}]) {
+            const q = quote(deps);
+            for (const [extra, call] of [
+                [
+                    { quoteId: q },
+                    `bugnet_redeem with orderId "ord_r", claim "${claim}" and quoteId "${q}"`,
+                ],
+                [
+                    { handle: testHandle },
+                    `bugnet_redeem with the handle, orderId "ord_r" and claim "${claim}"`,
+                ],
+                [{}, `bugnet_redeem with orderId "ord_r" and claim "${claim}"`],
+            ] as const) {
                 const r = await callTool(client, "bugnet_redeem", {
                     orderId: "ord_r",
                     claim,
                     ...extra,
                 });
                 expect(r.isError).toBe(true);
-                expect(r.text).toBe(unchecked("ord_r"));
-                expect(r.structured).toEqual({ message: r.text, orderId: "ord_r" });
+                expect(r.text).toBe(unchecked(call));
+                expect(r.structured).toEqual({ message: r.text, orderId: "ord_r", claim });
                 expect(r.text).not.toContain("othing was charged");
             }
         }

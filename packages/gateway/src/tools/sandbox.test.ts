@@ -279,9 +279,7 @@ describe("bugnet_start", () => {
         expect(r.structured).toEqual(
             expect.objectContaining({ x402Version: 2, accepts: [{ amount: "50000" }] }),
         );
-        expect(r.text).toMatch(
-            /Calling bugnet_start again without this orderId opens a new order the user would pay again\./,
-        );
+        expect(r.text).toMatch(/ Calling bugnet_start again opens a second order\.$/);
     });
 
     it("puts the pay link, the order and the guide where Claude Code's model sees them", async () => {
@@ -297,16 +295,11 @@ describe("bugnet_start", () => {
         const id = await quoteId(client);
         const r = await callTool<Record<string, unknown>>(client, "bugnet_start", startArgs(id));
         const guide =
-            "Pay $0.05 USDC here: https://pay.bugnet.sh/o/ord_2\nWrite the line above, exactly " +
-            "as it is, in your reply to the user before your next tool call, since the user " +
-            "sees your text, not tool results. The link opens a page where the user pays with " +
-            "a Solana wallet holding USDC. Then, in the same turn and without waiting for the " +
-            "user, call bugnet_redeem with orderId and claim " +
-            `(orderId "ord_2", claim "${claim}", quoteId "${id}"). It waits for the payment ` +
-            "and goes on once it lands; if it answers that the order is not paid yet, call it " +
-            "again, for up to 10 minutes in all. Calling bugnet_start again without this " +
-            "orderId opens a new order the user would pay again. The x402 maxTimeoutSeconds " +
-            "limits a wallet's signed payment, not the user's time to pay.";
+            "Reply to the user now, as text, with exactly this line:\n" +
+            "Pay $0.05 USDC here: https://pay.bugnet.sh/o/ord_2\n" +
+            "Then, in the same turn, call bugnet_redeem with orderId and claim " +
+            `(orderId "ord_2", claim "${claim}", quoteId "${id}"). It waits for the payment. ` +
+            "Calling bugnet_start again opens a second order.";
         expect(r.structured).toEqual({
             ...required,
             message: guide,
@@ -338,7 +331,7 @@ describe("bugnet_start", () => {
         expect(r.isError).toBe(true);
         expect(r.text.startsWith(`${JSON.stringify(required)}\n`)).toBe(true);
         expect(r.text).toMatch(
-            /\nOrder ord_3 is not paid yet, and a payment can take a few seconds to confirm\. /,
+            /\nOrder ord_3 is not paid yet, and a payment can take a few seconds to confirm\.$/,
         );
         expect(r.text).not.toMatch(/Payment required/);
         expect(r.structured).toEqual(
@@ -746,15 +739,14 @@ describe("bugnet_start", () => {
         const id = signed(deps);
         const r = await callTool(client, "bugnet_start", { ...startArgs(id), orderId, claim });
         expect(r.isError).toBe(true);
-        expect(r.text).toContain(
-            `Pay $0.05 USDC here: http://127.0.0.1:8787/o/${orderId}\nOrder ${orderId} is not ` +
-                "paid yet, and a payment can take a few seconds to confirm. Write the line " +
-                "above, exactly as it is, in your reply to the user before your next tool call",
-        );
-        expect(r.text).toContain(
-            "Then, in the same turn and without waiting for the user, call bugnet_redeem with " +
-                `orderId and claim (orderId "${orderId}", claim "${claim}", quoteId "${id}").`,
-        );
+        expect(r.text.split("\n").slice(1)).toEqual([
+            "Reply to the user now, as text, with exactly this line:",
+            `Pay $0.05 USDC here: http://127.0.0.1:8787/o/${orderId}`,
+            "Then, in the same turn, call bugnet_redeem with orderId and claim " +
+                `(orderId "${orderId}", claim "${claim}", quoteId "${id}"). It waits for the ` +
+                "payment. Calling bugnet_start again opens a second order.",
+            `Order ${orderId} is not paid yet, and a payment can take a few seconds to confirm.`,
+        ]);
         expect(r.structured).toEqual(expect.objectContaining({ orderId, claim, quoteId: id }));
     });
 

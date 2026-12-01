@@ -181,15 +181,17 @@ describe("bugnet_extend", () => {
         const client = await connectTools(deps);
         const first = await callTool(client, "bugnet_extend", args());
         expect(first.text).toMatch(
-            /\nPay \$0\.04 USDC here: https:\/\/pay\.bugnet\.sh\/o\/ord_x\nWrite /,
+            /\nReply to the user now, as text, with exactly this line:\nPay \$0\.04 USDC here: https:\/\/pay\.bugnet\.sh\/o\/ord_x\nThen, /,
         );
         const again = await callTool(client, "bugnet_extend", { ...args(), orderId: "ord_x" });
         expect(again.isError).toBe(true);
-        expect(again.text).toMatch(/\nOrder ord_x is not paid yet/);
-        expect(again.text).toMatch(
-            /without waiting for the user, call bugnet_redeem with orderId and claim \(orderId "ord_x" and the claim from its first payment step\)\./,
-        );
-        expect(again.text).toMatch(/Calling bugnet_extend again without this orderId/);
+        expect(again.text.split("\n").slice(2)).toEqual([
+            "Pay $0.04 USDC here: https://pay.bugnet.sh/o/ord_x",
+            "Then, in the same turn, call bugnet_redeem with orderId and claim (orderId " +
+                '"ord_x" and the claim from its first payment step). It waits for the payment. ' +
+                "Calling bugnet_extend again opens a second order.",
+            "Order ord_x is not paid yet, and a payment can take a few seconds to confirm.",
+        ]);
     });
 
     it("lists the options for a package that does not extend this sandbox", async () => {

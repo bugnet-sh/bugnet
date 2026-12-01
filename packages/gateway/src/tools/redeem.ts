@@ -48,9 +48,11 @@ import {
     paymentRequiredResult,
     refusalError,
     retryCall,
+    type OrderTool,
     type PaymentStepContext,
+    type RetryWith,
 } from "./orders.ts";
-import { payLine, waitWithPrompt } from "./payprompt.ts";
+import { orderKind, payLine, waitWithPrompt } from "./payprompt.ts";
 import { placeReserveMs, startPaid } from "./sandbox.ts";
 
 export const redeemInput = z.object({
@@ -74,14 +76,15 @@ const lookEveryMs = 5_000;
 // The least time a look at the order gets, as bugnet_start leaves for its own order call
 const lookMs = 5_000;
 
-function awaitingPayment(order: OrderResult): boolean {
-    return (
-        order.status === "payment_required" ||
-        (order.status === "refused" && order.reason === "settling")
-    );
+function settling(order: OrderResult): boolean {
+    return order.status === "refused" && order.reason === "settling";
 }
 
-// Looks at an unpaid order again until it is paid or refused, or the call's budget runs low
+function awaitingPayment(order: OrderResult): boolean {
+    return order.status === "payment_required" || settling(order);
+}
+
+// Looks at the order again while it is still waiting, until the call's budget runs low
 async function waitForPayment(
     deps: Deps,
     ctx: ServerContext,
@@ -89,6 +92,7 @@ async function waitForPayment(
     look: () => Promise<OrderResult>,
     budget: Budget,
     reserveMs: number,
+    waiting: (order: OrderResult) => boolean,
 ): Promise<OrderResult> {
     const tool = toolCallSignal();
     const pause =
@@ -104,7 +108,7 @@ async function waitForPayment(
         note,
         async () => {
             let order = first;
-            for (let n = 0; n < most && awaitingPayment(order); n++) {
+            for (let n = 0; n < most && waiting(order); n++) {
                 if (tool?.aborted || budget.left() < lookEveryMs + lookMs + reserveMs) break;
                 try {
                     await pause(lookEveryMs, tool);
@@ -190,6 +194,38 @@ export interface RedeemOptions {
     // Waits for an unpaid order to be paid, which a call that held a pay prompt has done
     wait: boolean;
     prompt?: PaymentStepContext["prompt"];
+    // The paid tool whose call this finishes, left out for bugnet_redeem's own call
+    origin?: OrderTool;
+    // The paid tool that makes an order of this kind, for a refusal that asks for a new one
+    maker?: OrderTool;
+    // The prompt closed a margin before the order could lapse, so settling there is a payment
+    inLife?: boolean;
+}
+
+const toolKinds: Readonly<Record<OrderTool, OrderKind | null>> = {
+    bugnet_start: "start",
+    bugnet_extend: "extend",
+    bugnet_x402_budget: "allowance",
+    bugnet_redeem: null,
+};
+
+const makers: Readonly<Record<OrderKind, OrderTool>> = {
+    start: "bugnet_start",
+    extend: "bugnet_extend",
+    allowance: "bugnet_x402_budget",
+};
+
+// Settling after a prompt on an order of unknown age may be a late payment or a lapsed order
+function unsureSettling(orderId: string, again: string, claim: string): GatewayError {
+    return new GatewayError(
+        "unavailable",
+        `redeem: Bugnet is still checking whether order ${orderId} was paid. Call ${again} in a ` +
+            "minute: it finishes the order if the payment landed, or answers that the order " +
+            "expired unpaid. Do not pay it again before then",
+        null,
+        null,
+        { orderId, claim, refusal: "settling" },
+    );
 }
 
 // A client that shows a pushed URL prompt gets the link as one, unless the call carried a payment
@@ -204,10 +240,18 @@ export async function redeemWithPrompt(
     ctx: ServerContext,
     order: AwaitingPayment,
     args: RedeemArgs,
-    kind: OrderKind | null,
+    tool: OrderTool,
 ): Promise<CallToolResult> {
-    await waitWithPrompt(deps, server, ctx, order, args.claim, kind);
-    return redeemOrder(deps, server, ctx, args, { wait: false, prompt: "shown" });
+    const kind = orderKind(order, toolKinds[tool]);
+    await waitWithPrompt(deps, server, ctx, order, args.claim, toolKinds[tool]);
+    return redeemOrder(deps, server, ctx, args, {
+        wait: false,
+        prompt: "shown",
+        ...(tool !== "bugnet_redeem" ? { origin: tool } : {}),
+        ...(kind ? { maker: makers[kind] } : {}),
+        // Only an order this call made has a known age, the claim comes back on a create alone
+        inLife: order.claim !== undefined,
+    });
 }
 
 // Finishes an order by its claim, for bugnet_redeem and for a paid tool that showed a pay prompt
@@ -243,6 +287,13 @@ export async function redeemOrder(
             claim,
             ...(handle !== undefined ? { handleSha256: handleHash(handle) } : {}),
         };
+        // After a pay prompt the agent never saw the claim, so every retry names it
+        const retry: RetryWith = {
+            claim,
+            ...(quoteId !== undefined ? { quoteId } : {}),
+            ...(handle !== undefined ? { handle: true } : {}),
+        };
+        const again = retryCall("bugnet_redeem", orderId, retry);
         const look = async (): Promise<OrderResult> => {
             try {
                 return await deps.payments.order(request, budget.signal(30_000, reserve));
@@ -250,21 +301,24 @@ export async function redeemOrder(
                 // A redeem is a retry by claim, so the user may have paid
                 throw new GatewayError(
                     "unavailable",
-                    `redeem: Bugnet could not check order ${orderId} right now. Call ` +
-                        "bugnet_redeem again with orderId and claim in a minute, and do " +
-                        "not pay again",
+                    `redeem: Bugnet could not check order ${orderId} right now. Call ${again} ` +
+                        "in a minute, and do not pay again",
                     null,
                     null,
-                    { orderId },
+                    { orderId, claim },
                 );
             }
         };
         let order = await look();
         if (opts.wait && order.status === "payment_required") {
             // The prompt is shown again, so the user who missed or closed it gets the link back
-            if (takesUrlPrompts())
-                return await redeemWithPrompt(deps, server, ctx, order, args, null);
-            order = await waitForPayment(deps, ctx, order, look, budget, reserve);
+            if (takesUrlPrompts()) {
+                return await redeemWithPrompt(deps, server, ctx, order, args, "bugnet_redeem");
+            }
+            order = await waitForPayment(deps, ctx, order, look, budget, reserve, awaitingPayment);
+        } else if (opts.prompt && settling(order)) {
+            // A payment that landed as the prompt closed is finished in the same call
+            order = await waitForPayment(deps, ctx, order, look, budget, reserve, settling);
         }
         if (order.status === "payment_required") {
             return paymentRequiredResult(order, {
@@ -274,16 +328,22 @@ export async function redeemOrder(
                 ...(quoteId !== undefined ? { quoteId } : {}),
                 withHandle: handle !== undefined,
                 ...(opts.prompt ? { prompt: opts.prompt } : {}),
+                ...(opts.origin ? { origin: opts.origin } : {}),
             });
         }
         if (order.status === "refused") {
-            throw (
-                paidOrderRefusal(order, quoteId !== undefined ? "start" : "x402", orderId) ??
-                refusalError(order, "redeem", "bugnet_redeem", {
-                    sentOrderId: orderId,
-                    handleSent: handle !== undefined,
-                })
-            );
+            const paid = paidOrderRefusal(order, quoteId !== undefined ? "start" : "x402", orderId);
+            if (paid) throw paid;
+            if (opts.prompt && !opts.inLife && settling(order)) {
+                throw unsureSettling(order.orderId ?? orderId, again, claim);
+            }
+            const origin = opts.maker ?? opts.origin;
+            throw refusalError(order, "redeem", "bugnet_redeem", {
+                sentOrderId: orderId,
+                handleSent: handle !== undefined,
+                retry,
+                ...(origin ? { origin } : {}),
+            });
         }
         const id = order.orderId;
         if (order.kind === "allowance") {

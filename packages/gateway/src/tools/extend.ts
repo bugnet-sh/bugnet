@@ -362,7 +362,7 @@ export const registerExtendTool: Register = (server, deps) => {
                             ctx,
                             order,
                             { orderId: order.orderId, claim: held, handle: args.handle },
-                            "extend",
+                            "bugnet_extend",
                         );
                     }
                     return paymentRequiredResult(order, {
