@@ -1,0 +1,942 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { testConfig } from "@bugnet/gateway/testing";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import type { CallToolResult } from "@modelcontextprotocol/server";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+    Autopay,
+    extendLeadMs,
+    orderMinutes,
+    packageMinutes,
+    withNotes,
+    type AutopaySettings,
+    type Timers,
+} from "./autopay.ts";
+import type { BridgePay } from "./bridge.ts";
+import { PaidOrders } from "./orders.ts";
+import { solanaMainnet, usdcMint, type OrderPayer, type PayOutcome } from "./pay.ts";
+import type { RemoteTools } from "./remote.ts";
+import { handleTask, orderTask, TaskLedger } from "./tasks.ts";
+import {
+    connectBridge,
+    fakeGateway,
+    grantRouter,
+    recordingLog,
+    testHandle,
+    testNow,
+    testPayOrigin,
+    type ConnectedBridge,
+} from "./testing/harness.ts";
+
+const handle = testHandle;
+const minute = 60_000;
+const morePrice = 3_355;
+const claim = "Ab3_".repeat(10) + "xY-";
+const iso = (ms: number) => new Date(ms).toISOString();
+
+let dir = "";
+const open: (() => Promise<void>)[] = [];
+
+beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "bugnet-autopay-"));
+});
+
+afterEach(async () => {
+    for (const close of open.splice(0)) await close();
+    await rm(dir, { recursive: true, force: true });
+});
+
+/* A clock whose timers run only when the test moves it */
+
+interface Clock {
+    now: () => number;
+    timers: Timers;
+    pending(): number[];
+    advance(ms: number, autopay: Autopay): Promise<void>;
+}
+
+function fakeClock(start = testNow): Clock {
+    let t = start;
+    let next = 1;
+    const queue: { at: number; fn: () => void; id: number }[] = [];
+    return {
+        now: () => t,
+        timers: {
+            set(fn, ms) {
+                const id = next++;
+                queue.push({ at: t + ms, fn, id });
+                return id;
+            },
+            clear(id) {
+                const i = queue.findIndex((q) => q.id === id);
+                if (i >= 0) queue.splice(i, 1);
+            },
+        },
+        pending: () => queue.map((q) => q.at - t).sort((a, b) => a - b),
+        async advance(ms, autopay) {
+            const end = t + ms;
+            for (;;) {
+                queue.sort((a, b) => a.at - b.at);
+                const due = queue[0];
+                if (!due || due.at > end) break;
+                queue.shift();
+                t = Math.max(t, due.at);
+                due.fn();
+                await autopay.idle();
+            }
+            t = end;
+        },
+    };
+}
+
+/* A gateway stand-in with one sandbox, its status, and its paid extensions */
+
+interface Box {
+    state: string;
+    deadline: number;
+    readyAt: number;
+    extensions: Record<string, unknown>[];
+    // What an extend without an order answers instead of a payment step
+    refuse?: CallToolResult;
+}
+
+const more = (over: Record<string, unknown> = {}) => ({
+    packageId: "small-10m-more",
+    minutes: 10,
+    priceUsd: "$0.003355",
+    available: true,
+    ...over,
+});
+
+function ok(fields: Record<string, unknown>): CallToolResult {
+    return {
+        content: [{ type: "text", text: "fine" }],
+        structuredContent: { message: "fine", ...fields },
+    };
+}
+
+function failed(text: string, fields: Record<string, unknown> = {}): CallToolResult {
+    return {
+        isError: true,
+        content: [{ type: "text", text }],
+        structuredContent: { message: text, ...fields },
+    };
+}
+
+function paymentStepFor(
+    orderId: string,
+    amount: number,
+    kind: string,
+    payTo = "P",
+): CallToolResult {
+    const due = {
+        x402Version: 2,
+        accepts: [
+            {
+                scheme: "exact",
+                network: solanaMainnet,
+                asset: usdcMint,
+                amount: String(amount),
+                payTo,
+                maxTimeoutSeconds: 60,
+                extra: { memo: orderId, feePayer: "F" },
+            },
+        ],
+    };
+    const text = `Payment required for order ${orderId}.`;
+    return {
+        isError: true,
+        content: [
+            { type: "text", text: JSON.stringify(due) },
+            { type: "text", text },
+        ],
+        structuredContent: {
+            ...due,
+            message: text,
+            orderId,
+            payUrl: `${testPayOrigin}/o/${orderId}`,
+            claim,
+            kind,
+        },
+    };
+}
+
+interface StandIn extends RemoteTools {
+    calls: { name: string; args: Record<string, unknown> }[];
+    orders: Map<string, { paid: boolean; applied: boolean; kind: string }>;
+    statusFails: number;
+    redeemFails: boolean;
+}
+
+function standIn(clock: Clock, box: Box, tools: Record<string, unknown>[] = []): StandIn {
+    let n = 0;
+    const r: StandIn = {
+        calls: [],
+        orders: new Map(),
+        statusFails: 0,
+        redeemFails: false,
+        instructions: () => undefined,
+        listTools: async () => tools as never,
+        callTool: async (params) => {
+            const name = params.name as string;
+            const args = (params.arguments ?? {}) as Record<string, unknown>;
+            r.calls.push({ name, args });
+            if (name === "bugnet_status") {
+                if (r.statusFails > 0) {
+                    r.statusFails -= 1;
+                    throw new Error("connect ECONNREFUSED 127.0.0.1:443");
+                }
+                return ok({
+                    state: box.state,
+                    packageId: "small-10m",
+                    deadline: iso(box.deadline),
+                    usedSeconds: Math.round((clock.now() - box.readyAt) / 1000),
+                    extensions: box.extensions,
+                });
+            }
+            const paid = typeof args.orderId === "string" ? r.orders.get(args.orderId) : undefined;
+            if (name === "bugnet_extend" || name === "bugnet_x402_budget") {
+                const kind = name === "bugnet_extend" ? "extend" : "allowance";
+                if (typeof args.orderId === "string") {
+                    if (r.redeemFails) {
+                        return failed("extend: the sandbox service did not confirm the extension.");
+                    }
+                    if (!paid?.paid) return failed("not paid");
+                    if (!paid.applied && kind === "extend") box.deadline += 10 * minute;
+                    paid.applied = true;
+                    return ok({ orderId: args.orderId, deadline: iso(box.deadline) });
+                }
+                if (box.refuse && kind === "extend") return box.refuse;
+                const id = `ord_${kind}${++n}`;
+                r.orders.set(id, { paid: false, applied: false, kind });
+                const amount = kind === "extend" ? morePrice : 1_003_000;
+                return paymentStepFor(id, amount, kind);
+            }
+            if (name === "bugnet_start") {
+                if (typeof args.orderId === "string") {
+                    if (!paid?.paid) return failed("not paid");
+                    return ok({ handle, orderId: args.orderId, deadline: iso(box.deadline) });
+                }
+                const id = `ord_start${++n}`;
+                r.orders.set(id, { paid: false, applied: false, kind: "start" });
+                return paymentStepFor(id, 50_000, "start");
+            }
+            if (name === "bugnet_stop") {
+                box.state = "ended";
+                return ok({ state: "ended" });
+            }
+            return ok({ ran: name });
+        },
+    };
+    return r;
+}
+
+interface FakePayer extends OrderPayer {
+    calls: { orderId: string; amountMicros: number; maxMicros: number }[];
+    outcome: PayOutcome;
+}
+
+// Pays as the key signer would, marking the stand-in's order paid when the outcome says so
+function fakePayer(remote: StandIn): FakePayer {
+    const p: FakePayer = {
+        calls: [],
+        outcome: { kind: "paid" },
+        async pay(step, maxMicros) {
+            p.calls.push({ orderId: step.orderId, amountMicros: step.amountMicros, maxMicros });
+            if (p.outcome.kind === "paid") remote.orders.get(step.orderId)!.paid = true;
+            return p.outcome;
+        },
+    };
+    return p;
+}
+
+const defaults: AutopaySettings = {
+    taskMicros: 5_000_000,
+    taskMinutes: 240,
+    maxPaymentMicros: 5_000_000,
+    dailyMicros: 5_000_000,
+};
+
+interface Setup {
+    clock: Clock;
+    box: Box;
+    remote: StandIn;
+    payer: FakePayer;
+    lines: string[];
+    tasks: TaskLedger;
+    pay: BridgePay;
+    autopay: Autopay;
+    today: { micros: number };
+}
+
+function build(
+    over: { settings?: Partial<AutopaySettings>; box?: Partial<Box>; tools?: object[] } = {},
+): Setup {
+    const clock = fakeClock();
+    const box: Box = {
+        state: "ready",
+        deadline: clock.now() + 10 * minute,
+        readyAt: clock.now(),
+        extensions: [more()],
+        ...over.box,
+    };
+    const remote = standIn(clock, box, over.tools as Record<string, unknown>[]);
+    const payer = fakePayer(remote);
+    const { log, lines } = recordingLog();
+    const tasks = new TaskLedger({ dir: join(dir, "tasks"), now: clock.now });
+    const today = { micros: 0 };
+    const pay: BridgePay = {
+        origin: testPayOrigin,
+        payer,
+        orders: new PaidOrders(clock.now),
+        status: async (id) => {
+            const o = remote.orders.get(id);
+            return o === undefined ? null : o.paid ? "paid" : "unpaid";
+        },
+        sleep: async () => {},
+    };
+    const autopay = new Autopay({
+        settings: { ...defaults, ...over.settings },
+        tasks,
+        spend: { spentToday: async () => today.micros },
+        remote,
+        pay,
+        log,
+        now: clock.now,
+        timers: clock.timers,
+    });
+    return { clock, box, remote, payer, lines, tasks, pay, autopay, today };
+}
+
+async function started(over: Parameters<typeof build>[0] = {}): Promise<Setup> {
+    const s = build(over);
+    await s.autopay.started(
+        handle,
+        ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) }),
+    );
+    return s;
+}
+
+const names = (s: Setup) => s.remote.calls.map((c) => c.name);
+const extended = (task: number) =>
+    `Autopay extended this sandbox by 10 min for $0.003355 (task: ${usdOf(task)} of $5 spent).`;
+const usdOf = (micros: number) =>
+    `$${Math.floor(micros / 1e6)}.${String(micros % 1e6)
+        .padStart(6, "0")
+        .replace(/0+$/, "")
+        .padEnd(2, "0")}`;
+
+describe("auto-extend", () => {
+    it("extends 3 minutes before the deadline with the -more package and the key, then goes again from the new deadline", async () => {
+        const s = await started();
+        expect(s.clock.pending()).toEqual([10 * minute - extendLeadMs]);
+        await s.clock.advance(7 * minute - 1, s.autopay);
+        expect(s.remote.calls).toEqual([]);
+        await s.clock.advance(1, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend", "bugnet_extend"]);
+        expect(s.remote.calls[1]!.args).toEqual({
+            handle,
+            packageId: "small-10m-more",
+            confirmPriceUsd: "$0.003355",
+        });
+        expect(s.remote.calls[2]!.args).toEqual({
+            handle,
+            packageId: "small-10m-more",
+            confirmPriceUsd: "$0.003355",
+            orderId: "ord_extend1",
+            claim,
+        });
+        // The key pays no more than the order asks
+        expect(s.payer.calls).toEqual([
+            { orderId: "ord_extend1", amountMicros: morePrice, maxMicros: morePrice },
+        ]);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+        expect(s.autopay.takeNotes(handle)).toEqual([extended(morePrice)]);
+        expect(s.autopay.takeNotes(handle)).toEqual([]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+        expect(s.clock.pending()).toEqual([10 * minute]);
+        await s.clock.advance(10 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(2);
+        expect(s.autopay.takeNotes(handle)).toEqual([extended(2 * morePrice)]);
+        // The paid order was used, so no hold is left for the agent's next extend
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toBeUndefined();
+        const logged = s.lines.join("");
+        expect(logged).toContain('"msg":"autopay extended"');
+        expect(logged).not.toContain(handle);
+    });
+
+    it("stops for good once the agent calls bugnet_stop", async () => {
+        const s = await started();
+        s.autopay.observe("bugnet_stop", { handle }, ok({ state: "ended" }));
+        expect(s.clock.pending()).toEqual([]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: bugnet_stop was called.",
+        ]);
+        // A later deadline never brings it back
+        s.autopay.observe(
+            "bugnet_status",
+            { handle },
+            ok({ deadline: iso(testNow + 60 * minute) }),
+        );
+        await s.clock.advance(120 * minute, s.autopay);
+        expect(s.remote.calls).toEqual([]);
+        expect(s.lines.join("")).toContain('"reason":"stop"');
+    });
+
+    it.each([
+        ["bugnet_status", ["bugnet_status"]],
+        ["bugnet_extend", ["bugnet_status", "bugnet_extend"]],
+    ])("does not pay once bugnet_stop lands during the check's %s call", async (during, calls) => {
+        const s = await started();
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const r = await inner(params, opts);
+            if (params.name === during) {
+                s.autopay.observe("bugnet_stop", { handle }, ok({ state: "ended" }));
+            }
+            return r;
+        };
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(calls);
+        expect(s.payer.calls).toEqual([]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+    });
+
+    it("does not extend a sandbox no call used for 20 minutes, and goes on once one does", async () => {
+        const s = await started({ box: { deadline: testNow + 30 * minute } });
+        await s.clock.advance(27 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.payer.calls).toEqual([]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay did not extend this sandbox, since no call used it for 20 minutes. It " +
+                `ends at ${iso(testNow + 30 * minute)}. Call bugnet_extend to add time.`,
+        ]);
+        expect(s.clock.pending()).toEqual([]);
+        // A call naming the sandbox counts as use, so the check runs again at once
+        await s.clock.advance(minute, s.autopay);
+        s.autopay.touch(handle);
+        await s.clock.advance(0, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.box.deadline).toBe(testNow + 40 * minute);
+    });
+
+    it("extends a sandbox used 19 minutes ago", async () => {
+        const s = await started({ box: { deadline: testNow + 30 * minute } });
+        await s.clock.advance(8 * minute, s.autopay);
+        s.autopay.touch(handle);
+        await s.clock.advance(19 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("stops at task_usd before it opens an order", async () => {
+        const s = await started({ settings: { taskMicros: 5_000 } });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        s.autopay.takeNotes(handle);
+        s.autopay.touch(handle);
+        await s.clock.advance(10 * minute, s.autopay);
+        // Status only, no second order
+        expect(names(s).slice(3)).toEqual(["bugnet_status"]);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: the next 10 min for $0.003355 would pass " +
+                "task_usd ($0.005). This task has spent $0.003355 for 20 paid min so far. It ends " +
+                `at ${iso(testNow + 20 * minute)}. To let autopay go on, raise task_usd in ` +
+                "~/.config/bugnet/mcp.toml (at most 100) and restart the bridge. Or call " +
+                "bugnet_extend and the user pays that extension by hand at its link.",
+        ]);
+        expect(s.clock.pending()).toEqual([]);
+        expect(s.lines.join("")).toContain('"cap":"task_usd"');
+    });
+
+    it("stops at task_hours, counting the time the sandbox already has", async () => {
+        // 10 min used and left at the first check, so one extension fits in 20 min and no more
+        const s = await started({ settings: { taskMinutes: 20 } });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        s.autopay.takeNotes(handle);
+        await s.clock.advance(10 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.autopay.takeNotes(handle)[0]).toMatch(
+            /^Autopay stopped extending this sandbox: the next 10 min for \$0\.003355 would pass task_hours \(0\.33 h\)\. This task has spent \$0\.003355 for 20 paid min so far\./,
+        );
+    });
+
+    it("counts the start's window toward task_hours once its order is tied to the sandbox", async () => {
+        const s = build({ settings: { taskMinutes: 65 } });
+        await s.tasks.claim(
+            orderTask("ord_s"),
+            "ord_s",
+            { micros: 20_000, minutes: 60 },
+            { micros: 5_000_000, minutes: 240 },
+        );
+        await s.autopay.started(
+            handle,
+            ok({ handle, orderId: "ord_s", deadline: iso(s.box.deadline) }),
+        );
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 20_000, minutes: 60 });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("would pass task_hours (1.08 h)");
+    });
+
+    it("stops at max_payment_usd", async () => {
+        const s = await started({ settings: { maxPaymentMicros: 3_000 } });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.autopay.takeNotes(handle)[0]).toContain(
+            "would pass max_payment_usd ($0.003). This task has spent $0.00 for 10 paid min so far.",
+        );
+    });
+
+    it("stops at daily_usd", async () => {
+        const s = await started();
+        s.today.micros = 4_998_000;
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.autopay.takeNotes(handle)[0]).toContain(
+            "would pass daily_usd ($5). Payments from this computer's wallet total $4.998 " +
+                "today (UTC).",
+        );
+        expect(s.autopay.takeNotes(handle)).toEqual([]);
+    });
+
+    it("stops at the key signer's own daily cap, which another bridge may have reached", async () => {
+        const s = await started();
+        s.payer.outcome = { kind: "unavailable", reason: "key_daily_cap" };
+        s.today.micros = 4_990_000;
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend"]);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("would pass daily_usd ($5)");
+        // Nothing moved, so the task gets its dollars back
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+    });
+
+    it("stops at the longest time a sandbox can run, as status or extend says", async () => {
+        const s = await started({
+            box: { extensions: [more({ available: false, reason: "exceeds_lifetime" })] },
+        });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: it has reached the longest time a " +
+                `sandbox can run. It ends at ${iso(testNow + 10 * minute)}. Download what you ` +
+                "need before then.",
+        ]);
+        const t = await started({
+            box: {
+                refuse: failed(
+                    "extend: that would pass the longest time a sandbox can run, download what " +
+                        "you need before the deadline.",
+                ),
+            },
+        });
+        await t.clock.advance(7 * minute, t.autopay);
+        expect(names(t)).toEqual(["bugnet_status", "bugnet_extend"]);
+        expect(t.payer.calls).toEqual([]);
+        expect(t.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: it has reached the longest time a " +
+                `sandbox can run. It ends at ${iso(testNow + 10 * minute)}. Download what you ` +
+                "need before then.",
+        ]);
+        expect(t.clock.pending()).toEqual([]);
+    });
+
+    it("stops for good after a failed payment, and gives the task its dollars back", async () => {
+        const s = await started();
+        s.payer.outcome = { kind: "declined", reason: "payment_invalid" };
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend"]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox. The wallet on this computer did not pay: " +
+                "Payments refused the payment as invalid (payment_invalid), most often because " +
+                "the wallet holds too little USDC. It ends at " +
+                `${iso(testNow + 10 * minute)}.`,
+        ]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+        // The user extended it by hand and the agent goes on using it, still no autopay
+        s.payer.outcome = { kind: "paid" };
+        s.box.deadline = testNow + 60 * minute;
+        s.autopay.observe("bugnet_status", { handle }, ok({ deadline: iso(s.box.deadline) }));
+        await s.clock.advance(40 * minute, s.autopay);
+        s.autopay.touch(handle);
+        await s.clock.advance(20 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        expect(s.remote.calls.filter((c) => c.name === "bugnet_status")).toHaveLength(1);
+    });
+
+    it("keeps an unsure payment counted, and redeems it once its page says paid", async () => {
+        const s = await started();
+        s.payer.outcome = { kind: "unknown" };
+        // The wallet's answer was lost, but the payment landed
+        const pay = s.payer.pay.bind(s.payer);
+        s.payer.pay = async (step, max, note) => {
+            const o = await pay(step, max, note);
+            s.remote.orders.get(step.orderId)!.paid = true;
+            return o;
+        };
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend", "bugnet_extend"]);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+    });
+
+    it("never pays an extension twice when its redeem is lost, and holds it for the agent", async () => {
+        const s = await started();
+        s.remote.redeemFails = true;
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        const [line] = s.autopay.takeNotes(handle);
+        expect(line).toContain(
+            "it paid order ord_extend1 for more time, but the extension was not confirmed",
+        );
+        expect(line).toContain(`claim "${claim}"`);
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toEqual(
+            expect.objectContaining({ orderId: "ord_extend1", state: "paid" }),
+        );
+        await s.clock.advance(60 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("stops when the sandbox is no longer running", async () => {
+        const s = await started();
+        s.box.state = "ended";
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: it is no longer running (ended).",
+        ]);
+    });
+
+    it("waits for the new deadline when the agent already extended", async () => {
+        const s = await started();
+        // The agent's own extension moved the deadline, which its result shows
+        s.box.deadline = testNow + 20 * minute;
+        s.autopay.observe(
+            "bugnet_extend",
+            { handle, packageId: "small-10m-more" },
+            ok({ deadline: iso(s.box.deadline) }),
+        );
+        expect(s.clock.pending()).toEqual([17 * minute]);
+        // A deadline the bridge never saw is read from status at the check
+        s.box.deadline = testNow + 30 * minute;
+        await s.clock.advance(17 * minute, s.autopay);
+        expect(names(s)).toEqual(["bugnet_status"]);
+        expect(s.clock.pending()).toEqual([10 * minute]);
+    });
+
+    it("retries a gateway that does not answer, and gives up near the deadline", async () => {
+        const s = await started();
+        s.remote.statusFails = 2;
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.clock.pending()).toEqual([30_000]);
+        await s.clock.advance(30_000, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        // 2.5 min left leaves no room for another try
+        await s.clock.advance(30_000, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+        const t = await started();
+        t.remote.statusFails = 10;
+        await t.clock.advance(10 * minute, t.autopay);
+        expect(t.payer.calls).toEqual([]);
+        expect(t.autopay.takeNotes(handle)).toEqual([
+            "Autopay did not extend this sandbox: Bugnet's gateway did not answer. It ends at " +
+                `${iso(testNow + 10 * minute)}. Call bugnet_extend to add time.`,
+        ]);
+    });
+
+    it("keeps the task's budget across a bridge restart", async () => {
+        const s = await started({ settings: { taskMicros: 7_000 } });
+        await s.clock.advance(7 * minute, s.autopay);
+        await s.clock.advance(10 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(2);
+        // A new process with the same ledger folder, tracking the same sandbox
+        const tasks = new TaskLedger({ dir: join(dir, "tasks"), now: s.clock.now });
+        expect(await tasks.totals(handleTask(handle))).toEqual({
+            micros: 2 * morePrice,
+            minutes: 20,
+        });
+        const again = new Autopay({
+            settings: { ...defaults, taskMicros: 7_000 },
+            tasks,
+            spend: { spentToday: async () => 0 },
+            remote: s.remote,
+            pay: s.pay,
+            log: recordingLog().log,
+            now: s.clock.now,
+            timers: s.clock.timers,
+        });
+        s.autopay.close();
+        await again.started(handle, ok({ handle, deadline: iso(s.box.deadline) }));
+        again.touch(handle);
+        await s.clock.advance(10 * minute, again);
+        expect(s.payer.calls).toHaveLength(2);
+        expect(again.takeNotes(handle)[0]).toContain("would pass task_usd ($0.007)");
+    });
+});
+
+describe("the minutes an order buys", () => {
+    const result = (sc: Record<string, unknown> = {}) => ok(sc);
+
+    it("reads the package's own minutes from its id", () => {
+        expect(packageMinutes("small-10m")).toBe(10);
+        expect(packageMinutes("gpu-h100-10m-more")).toBe(10);
+        expect(packageMinutes("custom")).toBeNull();
+        expect(packageMinutes(7)).toBeNull();
+    });
+
+    it("takes the most any source names, rounded up to whole packages", () => {
+        expect(orderMinutes("bugnet_start", { packageId: "small-10m" }, result())).toBe(10);
+        expect(
+            orderMinutes("bugnet_start", { packageId: "small-10m", minutes: 25 }, result()),
+        ).toBe(30);
+        expect(
+            orderMinutes(
+                "bugnet_start",
+                { packageId: "small-10m", minutes: 25 },
+                result({ minutes: 60 }),
+            ),
+        ).toBe(60);
+        expect(orderMinutes("bugnet_extend", { packageId: "small-10m-more" }, result())).toBe(10);
+        expect(orderMinutes("bugnet_x402_budget", { handle }, result())).toBe(0);
+    });
+
+    it("answers null, so autopay pays nothing, when no source can tell", () => {
+        expect(orderMinutes("bugnet_start", { packageId: "custom" }, result())).toBeNull();
+        expect(orderMinutes("bugnet_extend", { packageId: "custom" }, result())).toBeNull();
+        expect(
+            orderMinutes("bugnet_start", { packageId: "small-10m", minutes: "60" }, result()),
+        ).toBeNull();
+        expect(
+            orderMinutes("bugnet_start", { packageId: "small-10m", minutes: 0 }, result()),
+        ).toBeNull();
+    });
+});
+
+describe("notes on results", () => {
+    it("lead a result's text and message, and follow a payment step's", () => {
+        const r = withNotes(ok({ jobId: "j" }), ["one", "two"]) as CallToolResult;
+        expect(r.content).toEqual([{ type: "text", text: "one\ntwo\nfine" }]);
+        expect(r.structuredContent).toEqual({ message: "one\ntwo\nfine", jobId: "j" });
+        const step = withNotes(paymentStepFor("ord_x", 1, "extend"), ["one"]) as CallToolResult;
+        expect((step.content[0] as { text: string }).text).toMatch(/^\{/);
+        expect((step.content[1] as { text: string }).text).toBe(
+            "Payment required for order ord_x.\none",
+        );
+        const same = ok({});
+        expect(withNotes(same, [])).toBe(same);
+    });
+});
+
+/* Through the bridge */
+
+async function bridgeWith(s: Setup, autopay = true): Promise<ConnectedBridge> {
+    const b = await connectBridge({
+        remote: s.remote,
+        deps: { pay: s.pay, ...(autopay ? { autopay: s.autopay } : {}), now: s.clock.now },
+    });
+    open.push(b.close);
+    return b;
+}
+
+const text = (r: unknown) =>
+    ((r as CallToolResult).content as { type: string; text?: string }[])
+        .map((c) => c.text ?? "")
+        .join("\n");
+
+describe("the bridge under autopay", () => {
+    it("drops the approval prompt from the three paid tools, and only under autopay", async () => {
+        const gw = await fakeGateway(grantRouter, {
+            config: testConfig('listen_addr = "127.0.0.1:0"'),
+        });
+        open.push(gw.close);
+        const direct = new Client({ name: "direct", version: "0" });
+        await direct.connect(new StreamableHTTPClientTransport(new URL(gw.url)));
+        open.push(() => direct.close());
+        const theirs = (await direct.listTools()).tools;
+        const flagged = theirs.filter(
+            (t) => t._meta?.["anthropic/requiresUserInteraction"] === true,
+        );
+        expect(flagged.map((t) => t.name).sort()).toEqual(
+            expect.arrayContaining(["bugnet_extend", "bugnet_start"]),
+        );
+        const list = async (autopay: boolean) => {
+            const s = build();
+            const b = await connectBridge({
+                gateway: gw.url,
+                deps: { pay: s.pay, ...(autopay ? { autopay: s.autopay } : {}) },
+            });
+            open.push(b.close);
+            return (await b.client.listTools()).tools;
+        };
+        const plain = await list(false);
+        const expected = theirs.filter((t) => t.name !== "bugnet_secret_put_grant");
+        expect(JSON.stringify(plain.slice(0, -1))).toBe(JSON.stringify(expected));
+        const auto = await list(true);
+        for (const name of ["bugnet_start", "bugnet_extend", "bugnet_x402_budget"]) {
+            const tool = auto.find((t) => t.name === name);
+            if (!tool) continue;
+            expect(tool._meta?.["anthropic/requiresUserInteraction"], name).toBeUndefined();
+        }
+        // Every other tool, and every other field, is as the gateway lists it
+        const strip = (tools: typeof theirs) =>
+            tools.map((t) => {
+                const copy = { ...t, _meta: { ...t._meta } };
+                delete copy._meta["anthropic/requiresUserInteraction"];
+                return copy;
+            });
+        expect(strip(auto)).toEqual(strip(plain));
+        expect(auto.filter((t) => t._meta?.["anthropic/requiresUserInteraction"])).toEqual(
+            plain.filter(
+                (t) =>
+                    t._meta?.["anthropic/requiresUserInteraction"] &&
+                    !["bugnet_start", "bugnet_extend", "bugnet_x402_budget"].includes(t.name),
+            ),
+        );
+    });
+
+    it("pays a start with the key, ties its order to the sandbox and extends it later", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.06" },
+        });
+        expect(r.isError).toBeFalsy();
+        expect((r.structuredContent as { handle: string }).handle).toBe(handle);
+        // Pay may pay no more than the order asks, below the confirmed price
+        expect(s.payer.calls).toEqual([
+            { orderId: "ord_start1", amountMicros: 50_000, maxMicros: 50_000 },
+        ]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 50_000, minutes: 10 });
+        expect(await s.tasks.totals(orderTask("ord_start1"))).toEqual({ micros: 0, minutes: 0 });
+        await s.clock.advance(7 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(2);
+        // The next call that names the sandbox carries the line, once
+        const exec = await b.client.callTool({
+            name: "bugnet_exec",
+            arguments: { handle, cmd: "ls" },
+        });
+        expect(text(exec)).toBe(`${extended(50_000 + morePrice)}\nfine`);
+        expect((exec.structuredContent as { message: string }).message).toBe(
+            `${extended(50_000 + morePrice)}\nfine`,
+        );
+        const again = await b.client.callTool({
+            name: "bugnet_exec",
+            arguments: { handle, cmd: "ls" },
+        });
+        expect(text(again)).toBe("fine");
+    });
+
+    it.each([
+        [
+            "bugnet_extend",
+            { packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+            "$0.003355",
+        ],
+        ["bugnet_x402_budget", { amountUsd: "1.00", confirmPriceUsd: "1.003" }, "$1.003"],
+    ] as const)(
+        "answers %s plainly at task_usd, with the link the user may still pay by hand",
+        async (tool, extra, price) => {
+            const s = build({ settings: { taskMicros: 3_000 } });
+            s.autopay.observe("bugnet_status", { handle }, ok({ deadline: iso(s.box.deadline) }));
+            const b = await bridgeWith(s);
+            const args = { handle, ...extra };
+            const r = await b.client.callTool({ name: tool, arguments: args });
+            expect(r.isError).toBe(true);
+            const kind = tool === "bugnet_extend" ? "extend" : "allowance";
+            const id = `ord_${kind}1`;
+            const minutes = tool === "bugnet_extend" ? " for 10 min" : "";
+            expect(text(r).split("\n").slice(0, 6)).toEqual([
+                `Autopay did not pay order ${id}: it would pass task_usd ($0.003).`,
+                `This task has spent $0.00 for 0 paid min so far, and the order asks ${price}${minutes}.`,
+                `This sandbox ends at ${iso(testNow + 10 * minute)}.`,
+                "To let autopay pay it, raise task_usd in ~/.config/bugnet/mcp.toml (at most 100) " +
+                    "and restart the bridge.",
+                "The user may still pay this one order by hand at its link.",
+                `Pay ${price} USDC here: ${testPayOrigin}/o/${id}`,
+            ]);
+            expect(s.payer.calls).toEqual([]);
+            // The same terms get the same order and the same answer, never a payment
+            const again = await b.client.callTool({ name: tool, arguments: args });
+            expect(text(again)).toBe(text(r));
+            expect(s.remote.calls.filter((c) => c.name === tool)).toHaveLength(1);
+            expect(s.payer.calls).toEqual([]);
+        },
+    );
+
+    it("answers plainly when the key signer refuses for its daily cap", async () => {
+        const s = build();
+        s.payer.outcome = { kind: "unavailable", reason: "key_daily_cap" };
+        s.today.micros = 4_900_000;
+        // Another bridge spends in between the bridge's check and the key's own
+        const pay = s.payer.pay.bind(s.payer);
+        s.payer.pay = async (step, max, note) => {
+            s.today.micros = 4_990_000;
+            return pay(step, max, note);
+        };
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        // The bridge's own check saw room, another bridge took it before the key signed
+        expect(s.payer.calls).toHaveLength(1);
+        expect(text(r).split("\n").slice(0, 4)).toEqual([
+            "Autopay did not pay order ord_start1: it would pass daily_usd ($5).",
+            "Payments from this computer's wallet total $4.99 today (UTC), and the order asks $0.05.",
+            "To let autopay pay it, raise daily_usd in ~/.config/bugnet/mcp.toml (at most 100) " +
+                "and restart the bridge, or wait for the next UTC day.",
+            "The user may still pay this one order by hand at its link.",
+        ]);
+        expect(await s.tasks.totals(orderTask("ord_start1"))).toEqual({ micros: 0, minutes: 0 });
+    });
+
+    it("checks the daily cap before the key signs", async () => {
+        const s = build();
+        s.today.micros = 4_990_000;
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r)).toMatch(/^Autopay did not pay order ord_start1: it would pass daily_usd/);
+    });
+
+    it("pays nothing for an order whose minutes it cannot tell", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "custom", confirmPriceUsd: "0.05" },
+        });
+        expect(s.payer.calls).toEqual([]);
+        expect(text(r)).toMatch(
+            /^The wallet on this computer did not pay: autopay could not tell how many paid minutes the order buys\./,
+        );
+    });
+
+    it("leaves every paid call as before without autopay", async () => {
+        const s = build({ settings: { taskMicros: 1 } });
+        const b = await bridgeWith(s, false);
+        const r = await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.06" },
+        });
+        expect(r.isError).toBeFalsy();
+        expect(s.payer.calls).toEqual([
+            { orderId: "ord_start1", amountMicros: 50_000, maxMicros: 60_000 },
+        ]);
+        await s.clock.advance(30 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+});

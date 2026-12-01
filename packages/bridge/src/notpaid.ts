@@ -23,6 +23,14 @@ function outcomeCause(outcome: NotPaid & { kind: "outcome" }): string {
     if (reason.startsWith("key_")) return `the wallet key could not pay it (${reason})`;
     if (o.kind === "unavailable") {
         if (reason === "start") return "pay could not be started";
+        if (reason === "autopay_ledger") {
+            return "autopay could not read or write its task ledger in ~/.config/bugnet/tasks";
+        }
+        if (reason === "autopay_minutes") {
+            return "autopay could not tell how many paid minutes the order buys";
+        }
+        if (reason === "autopay_task")
+            return "autopay could not tell which sandbox the order is for";
         if (reason === "no_curl") return "this pay has no curl tool";
         return `the wallet could not pay it (${reason})`;
     }

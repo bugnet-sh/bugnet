@@ -1,0 +1,837 @@
+// Opt-in autopay pays a sandbox's start, extensions and allowances with the key, within its caps
+import {
+    isInputRequiredResult,
+    type CallToolResult,
+    type InputRequiredResult,
+} from "@modelcontextprotocol/server";
+import type { BridgePay } from "./bridge.ts";
+import { dailyCeilingUsd, paymentCeilingUsd, taskHoursCeiling } from "./config.ts";
+import { freesReservation } from "./keypay.ts";
+import { waitPaid } from "./linkpay.ts";
+import { handleTag, type Log } from "./log.ts";
+import { notPaidLine, type NotPaid } from "./notpaid.ts";
+import { afterPaymentText, orderKey, spentRefusals } from "./orders.ts";
+import {
+    payRefusal,
+    paymentStep,
+    priceMicros,
+    usdText,
+    type PaidTool,
+    type PaymentStep,
+    type PayOutcome,
+} from "./pay.ts";
+import { paymentRequired } from "./payment.ts";
+import type { RemoteResult, RemoteTools } from "./remote.ts";
+import type { SpendLedger } from "./spend.ts";
+import { handleTask, orderTask, type TaskLedger, type TaskTotals } from "./tasks.ts";
+
+export const extendLeadMs = 3 * 60_000;
+export const idleMs = 20 * 60_000;
+export const retryMs = 30_000;
+// A deadline this far past the one checked means someone else already extended it
+const movedMs = 60_000;
+const statusTimeoutMs = 30_000;
+const extendTimeoutMs = 150_000;
+const settlingWaitMs = 60_000;
+
+export const settingsPath = "~/.config/bugnet/mcp.toml";
+
+export interface AutopaySettings {
+    taskMicros: number;
+    taskMinutes: number;
+    maxPaymentMicros: number;
+    dailyMicros: number;
+}
+
+export interface Timers {
+    set(fn: () => void, ms: number): unknown;
+    clear(timer: unknown): void;
+}
+
+const realTimers: Timers = {
+    set(fn, ms) {
+        const t = setTimeout(fn, ms);
+        t.unref();
+        return t;
+    },
+    clear(t) {
+        clearTimeout(t as NodeJS.Timeout);
+    },
+};
+
+export interface AutopayDeps {
+    settings: AutopaySettings;
+    tasks: TaskLedger;
+    spend: Pick<SpendLedger, "spentToday">;
+    remote: RemoteTools;
+    pay: BridgePay;
+    log: Log;
+    now: () => number;
+    timers?: Timers;
+}
+
+export type CapName = "task_usd" | "task_hours" | "max_payment_usd" | "daily_usd";
+
+export interface CapHit {
+    cap: CapName;
+    ask: TaskTotals;
+    task: TaskTotals;
+    // Today's payments from the wallet, for daily_usd
+    today?: number;
+}
+
+export type Gate =
+    { kind: "ok" } | { kind: "cap"; lines: string[] } | { kind: "refused"; reason: string };
+
+type Reserved = { kind: "ok" } | { kind: "cap"; hit: CapHit } | { kind: "refused"; reason: string };
+
+const handlePattern = /^sbx_[a-z2-7]{26}$/;
+
+function isHandle(v: unknown): v is string {
+    return typeof v === "string" && handlePattern.test(v);
+}
+
+// Whole dollars print as a setting reads, such as $5
+export function dollars(micros: number): string {
+    return micros % 1_000_000 === 0 ? `$${micros / 1_000_000}` : usdText(micros);
+}
+
+function hours(minutes: number): string {
+    return `${Number((minutes / 60).toFixed(2))} h`;
+}
+
+const ceilings: Record<CapName, number> = {
+    task_usd: dailyCeilingUsd,
+    task_hours: taskHoursCeiling,
+    max_payment_usd: paymentCeilingUsd,
+    daily_usd: dailyCeilingUsd,
+};
+
+const ownMinutes = /-(\d{1,4})m(?:-more)?$/;
+
+// A package's own minutes, read from its id such as small-10m or small-10m-more
+export function packageMinutes(packageId: unknown): number | null {
+    if (typeof packageId !== "string") return null;
+    const n = Number(ownMinutes.exec(packageId)?.[1] ?? 0);
+    return n > 0 ? n : null;
+}
+
+// The paid minutes an order buys, the most any source names, or null when none can tell
+export function orderMinutes(
+    tool: string,
+    args: Record<string, unknown>,
+    result: CallToolResult,
+): number | null {
+    if (tool === "bugnet_x402_budget") return 0;
+    const own = packageMinutes(args.packageId);
+    const known: number[] = own === null ? [] : [own];
+    const echoed = (result.structuredContent as { minutes?: unknown } | undefined)?.minutes;
+    if (typeof echoed === "number" && Number.isSafeInteger(echoed) && echoed > 0) {
+        known.push(echoed);
+    }
+    if (tool === "bugnet_start" && args.minutes !== undefined) {
+        const asked = args.minutes;
+        if (typeof asked !== "number" || !Number.isSafeInteger(asked) || asked <= 0) return null;
+        // The gateway rounds a window up to whole packages
+        const block = own ?? 10;
+        known.push(Math.ceil(asked / block) * block);
+    }
+    return known.length > 0 ? Math.max(...known) : null;
+}
+
+// Only refusals that come before anything is signed, or before Payments broadcasts, moved nothing
+function movedNothing(o: PayOutcome): boolean {
+    if (o.kind !== "declined" && o.kind !== "unavailable") return false;
+    if (freesReservation(o)) return true;
+    if (o.kind === "unavailable" && (o.reason === "start" || o.reason === "no_curl")) return true;
+    return o.reason.startsWith("key_") && o.reason !== "key_busy";
+}
+
+// The key signer's own refusals for the two caps it holds
+function signerCap(o: PayOutcome): CapName | null {
+    if (o.kind !== "unavailable") return null;
+    if (o.reason === "key_payment_cap") return "max_payment_usd";
+    return o.reason === "key_daily_cap" ? "daily_usd" : null;
+}
+
+function firstLine(r: CallToolResult): string {
+    const text = r.content.find((c) => c.type === "text")?.text ?? "";
+    return text.split("\n")[0]!.slice(0, 200);
+}
+
+interface Extension {
+    packageId: string;
+    minutes: number;
+    priceUsd: string;
+    available: boolean;
+    reason?: string;
+}
+
+function isExtension(v: unknown): v is Extension {
+    const e = v as Extension;
+    return (
+        typeof e === "object" &&
+        e !== null &&
+        typeof e.packageId === "string" &&
+        Number.isSafeInteger(e.minutes) &&
+        e.minutes > 0 &&
+        e.minutes <= 1440 &&
+        typeof e.priceUsd === "string" &&
+        typeof e.available === "boolean"
+    );
+}
+
+// The -more package status lists for the sandbox, or why there is none
+function pickExtension(list: unknown, packageId: unknown): Extension | "lifetime" | null {
+    const more = (Array.isArray(list) ? list : [])
+        .filter(isExtension)
+        .filter((e) => e.packageId.endsWith("-more"));
+    const open = more.filter((e) => e.available);
+    const own = open.find((e) => e.packageId === `${String(packageId)}-more`);
+    if (own) return own;
+    if (open.length === 1) return open[0]!;
+    if (open.length === 0 && more.some((e) => e.reason === "exceeds_lifetime")) return "lifetime";
+    return null;
+}
+
+interface StatusView {
+    state?: unknown;
+    packageId?: unknown;
+    deadline?: unknown;
+    usedSeconds?: unknown;
+    extensions?: unknown;
+}
+
+// The sandbox's paid time as the gateway sees it, used and left, in whole minutes
+function paidMinutes(s: StatusView, deadline: number, now: number): number {
+    const used = typeof s.usedSeconds === "number" && s.usedSeconds >= 0 ? s.usedSeconds : 0;
+    return Math.ceil((used + Math.max(0, deadline - now) / 1000) / 60);
+}
+
+type Stop =
+    | { code: "stop" }
+    | { code: "not_running"; state: string }
+    | { code: "cap"; hit: CapHit }
+    | { code: "lifetime" }
+    | { code: "payment"; why: NotPaid }
+    | { code: "refused"; detail: string }
+    | { code: "unconfirmed"; step: PaymentStep; detail: string };
+
+type Park = "idle" | "gateway" | "no_offer";
+
+interface Tracked {
+    deadline: number | null;
+    lastUsed: number;
+    timer: unknown;
+    busy: boolean;
+    // Stopped for good, so no later deadline brings auto-extend back
+    stopped: boolean;
+    // Why the check at this deadline did not extend, until a later deadline or a use
+    parked: Park | null;
+}
+
+export class Autopay {
+    private readonly deps: AutopayDeps;
+    private readonly timers: Timers;
+    private readonly tracked = new Map<string, Tracked>();
+    private readonly deadlines = new Map<string, number>();
+    private readonly notes = new Map<string, string[]>();
+    private readonly capped = new Map<string, readonly string[]>();
+    private readonly running = new Set<Promise<void>>();
+
+    constructor(deps: AutopayDeps) {
+        this.deps = deps;
+        this.timers = deps.timers ?? realTimers;
+    }
+
+    /* The calls the bridge relays */
+
+    // Any call naming the handle counts as use
+    touch(handle: unknown): void {
+        if (!isHandle(handle)) return;
+        const t = this.tracked.get(handle);
+        if (!t) return;
+        t.lastUsed = this.deps.now();
+        if (t.parked === "idle" && !t.busy && !t.stopped && (t.deadline ?? 0) > this.deps.now()) {
+            t.parked = null;
+            this.schedule(handle, t, this.deps.now());
+        }
+    }
+
+    observe(tool: string, args: Record<string, unknown>, result: RemoteResult): void {
+        if (isInputRequiredResult(result)) return;
+        const r = result as CallToolResult;
+        const sc = r.structuredContent as { handle?: unknown; deadline?: unknown } | undefined;
+        const handle = isHandle(args.handle)
+            ? args.handle
+            : isHandle(sc?.handle)
+              ? sc.handle
+              : null;
+        if (handle === null) return;
+        if (tool === "bugnet_stop") {
+            const t = this.tracked.get(handle);
+            if (t && !t.stopped) this.stop(handle, t, { code: "stop" });
+            return;
+        }
+        const deadline = typeof sc?.deadline === "string" ? Date.parse(sc.deadline) : NaN;
+        if (r.isError || !Number.isFinite(deadline)) return;
+        this.deadlines.set(handle, deadline);
+        const t = this.tracked.get(handle);
+        if (!t || t.stopped) return;
+        const moved = t.deadline !== deadline;
+        t.deadline = deadline;
+        if (t.busy) return;
+        if (moved) t.parked = null;
+        if (moved || (t.timer === undefined && t.parked === null)) {
+            this.schedule(handle, t, deadline - extendLeadMs);
+        }
+    }
+
+    // A sandbox this bridge started, whose start order joins its task and which auto-extend watches
+    async started(handle: string, result: RemoteResult): Promise<void> {
+        if (isInputRequiredResult(result)) return;
+        const sc = (result as CallToolResult).structuredContent as
+            { orderId?: unknown; deadline?: unknown } | undefined;
+        if (typeof sc?.orderId === "string") {
+            await this.deps.tasks.tie(sc.orderId, handle).catch(() => {
+                this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
+            });
+        }
+        if (this.tracked.has(handle)) return;
+        const deadline = typeof sc?.deadline === "string" ? Date.parse(sc.deadline) : NaN;
+        const t: Tracked = {
+            deadline: Number.isFinite(deadline) ? deadline : null,
+            lastUsed: this.deps.now(),
+            timer: undefined,
+            busy: false,
+            stopped: false,
+            parked: null,
+        };
+        this.tracked.set(handle, t);
+        if (t.deadline !== null) {
+            this.deadlines.set(handle, t.deadline);
+            this.schedule(handle, t, t.deadline - extendLeadMs);
+        }
+    }
+
+    // The lines waiting for the next result that names the handle, given once
+    takeNotes(handle: unknown): string[] {
+        if (!isHandle(handle)) return [];
+        const lines = this.notes.get(handle) ?? [];
+        this.notes.delete(handle);
+        return lines;
+    }
+
+    /* Payments for the agent's own paid calls */
+
+    // Checks the task's dollars and hours, then the per-payment and daily caps, and holds the order
+    async gate(
+        tool: PaidTool,
+        args: Record<string, unknown>,
+        result: CallToolResult,
+        step: PaymentStep,
+    ): Promise<Gate> {
+        const handle = tool === "bugnet_start" ? null : isHandle(args.handle) ? args.handle : null;
+        if (tool !== "bugnet_start" && handle === null) {
+            return { kind: "refused", reason: "autopay_task" };
+        }
+        const minutes = orderMinutes(tool, args, result);
+        if (minutes === null) return { kind: "refused", reason: "autopay_minutes" };
+        const task = handle === null ? orderTask(step.orderId) : handleTask(handle);
+        const r = await this.reserve(task, step.orderId, { micros: step.amountMicros, minutes });
+        if (r.kind !== "cap") return r;
+        return { kind: "cap", lines: await this.capLines(r.hit, step, handle) };
+    }
+
+    // A payment that surely moved nothing gives its dollars and minutes back to the task
+    async settle(orderId: string, outcome: PayOutcome): Promise<void> {
+        await this.deps.tasks.settle(orderId, !movedNothing(outcome)).catch(() => {
+            this.deps.log.warn("autopay task settle failed", { orderId });
+        });
+    }
+
+    // The plain answer when the key signer itself refused for its per-payment or daily cap
+    async outcomeCap(
+        tool: PaidTool,
+        args: Record<string, unknown>,
+        step: PaymentStep,
+        outcome: PayOutcome,
+    ): Promise<string[] | null> {
+        const cap = signerCap(outcome);
+        if (cap === null) return null;
+        const handle = tool === "bugnet_start" ? null : isHandle(args.handle) ? args.handle : null;
+        const task = handle === null ? orderTask(step.orderId) : handleTask(handle);
+        const totals = await this.deps.tasks.totals(task).catch(() => ({ micros: 0, minutes: 0 }));
+        const today =
+            cap === "daily_usd"
+                ? await this.deps.spend.spentToday().catch(() => undefined)
+                : undefined;
+        const hit: CapHit = {
+            cap,
+            ask: { micros: step.amountMicros, minutes: 0 },
+            task: totals,
+            ...(today !== undefined ? { today } : {}),
+        };
+        return this.capLines(hit, step, handle);
+    }
+
+    rememberCap(orderId: string, lines: readonly string[]): void {
+        this.capped.set(orderId, lines);
+    }
+
+    cappedLines(orderId: string): readonly string[] | undefined {
+        return this.capped.get(orderId);
+    }
+
+    private async capHit(
+        task: string,
+        ask: TaskTotals,
+        floorMinutes = 0,
+    ): Promise<{ hit: CapHit | null; totals: TaskTotals }> {
+        const s = this.deps.settings;
+        const t = await this.deps.tasks.totals(task);
+        const totals = { micros: t.micros, minutes: Math.max(t.minutes, floorMinutes) };
+        const hit = (cap: CapName, today?: number): CapHit => ({
+            cap,
+            ask,
+            task: totals,
+            ...(today !== undefined ? { today } : {}),
+        });
+        if (totals.micros + ask.micros > s.taskMicros) return { hit: hit("task_usd"), totals: t };
+        if (totals.minutes + ask.minutes > s.taskMinutes) {
+            return { hit: hit("task_hours"), totals: t };
+        }
+        if (ask.micros > s.maxPaymentMicros) return { hit: hit("max_payment_usd"), totals: t };
+        const today = await this.deps.spend.spentToday();
+        if (today + ask.micros > s.dailyMicros) return { hit: hit("daily_usd", today), totals: t };
+        return { hit: null, totals: t };
+    }
+
+    // Every cap first, then a claim on the task that holds against other bridge processes too
+    private async reserve(
+        task: string,
+        orderId: string,
+        ask: TaskTotals,
+        floorMinutes = 0,
+    ): Promise<Reserved> {
+        const s = this.deps.settings;
+        try {
+            const { hit, totals } = await this.capHit(task, ask, floorMinutes);
+            if (hit) return { kind: "cap", hit };
+            const extra = Math.max(0, floorMinutes - totals.minutes);
+            const c = await this.deps.tasks.claim(task, orderId, ask, {
+                micros: s.taskMicros,
+                minutes: s.taskMinutes - extra,
+            });
+            if (c.kind === "reserved") return { kind: "ok" };
+            if (c.kind === "already_reserved") {
+                return { kind: "refused", reason: "key_already_reserved" };
+            }
+            return { kind: "cap", hit: { cap: c.cap, ask, task: c.spent } };
+        } catch {
+            return { kind: "refused", reason: "autopay_ledger" };
+        }
+    }
+
+    private limit(cap: CapName): string {
+        const s = this.deps.settings;
+        switch (cap) {
+            case "task_usd":
+                return dollars(s.taskMicros);
+            case "task_hours":
+                return hours(s.taskMinutes);
+            case "max_payment_usd":
+                return dollars(s.maxPaymentMicros);
+            case "daily_usd":
+                return dollars(s.dailyMicros);
+        }
+    }
+
+    private spentText(hit: CapHit): string {
+        if (hit.cap === "daily_usd" && hit.today !== undefined) {
+            return `Payments from this computer's wallet total ${usdText(hit.today)} today (UTC)`;
+        }
+        return (
+            `This task has spent ${usdText(hit.task.micros)} for ` +
+            `${hit.task.minutes} paid min so far`
+        );
+    }
+
+    private raiseText(cap: CapName): string {
+        return (
+            `raise ${cap} in ${settingsPath} (at most ${ceilings[cap]}) and restart the bridge` +
+            (cap === "daily_usd" ? ", or wait for the next UTC day" : "")
+        );
+    }
+
+    private async capLines(hit: CapHit, step: PaymentStep, handle: string | null) {
+        const ask = hit.ask;
+        const asks =
+            `the order asks ${usdText(ask.micros)}` +
+            (ask.minutes > 0 ? ` for ${ask.minutes} min` : "");
+        const deadline = handle === null ? undefined : await this.deadlineOf(handle);
+        return [
+            `Autopay did not pay order ${step.orderId}: it would pass ${hit.cap} ` +
+                `(${this.limit(hit.cap)}).`,
+            `${this.spentText(hit)}, and ${asks}.`,
+            ...(deadline !== undefined
+                ? [`This sandbox ends at ${new Date(deadline).toISOString()}.`]
+                : []),
+            `To let autopay pay it, ${this.raiseText(hit.cap)}.`,
+            "The user may still pay this one order by hand at its link.",
+        ];
+    }
+
+    // The sandbox's deadline as last seen, or as a free status call reads it now
+    private async deadlineOf(handle: string): Promise<number | undefined> {
+        const seen = this.deadlines.get(handle);
+        if (seen !== undefined) return seen;
+        const r = await this.call("bugnet_status", { handle }, 10_000).catch(() => null);
+        const d = (r?.structuredContent as { deadline?: unknown } | undefined)?.deadline;
+        const at = typeof d === "string" ? Date.parse(d) : NaN;
+        return Number.isFinite(at) ? at : undefined;
+    }
+
+    /* Auto-extend */
+
+    // Resolves once no check is running, for tests and shutdown
+    async idle(): Promise<void> {
+        while (this.running.size > 0) await Promise.all([...this.running]);
+    }
+
+    close(): void {
+        for (const t of this.tracked.values()) this.clearTimer(t);
+    }
+
+    private clearTimer(t: Tracked): void {
+        if (t.timer !== undefined) this.timers.clear(t.timer);
+        t.timer = undefined;
+    }
+
+    private schedule(handle: string, t: Tracked, at: number): void {
+        this.clearTimer(t);
+        if (t.stopped) return;
+        t.timer = this.timers.set(
+            () => {
+                t.timer = undefined;
+                const run = this.check(handle).finally(() => this.running.delete(run));
+                this.running.add(run);
+            },
+            Math.max(0, at - this.deps.now()),
+        );
+    }
+
+    private note(handle: string, line: string): void {
+        this.notes.set(handle, [...(this.notes.get(handle) ?? []), line]);
+    }
+
+    private endsAt(t: Tracked): string {
+        return t.deadline === null ? "" : ` It ends at ${new Date(t.deadline).toISOString()}.`;
+    }
+
+    private stop(handle: string, t: Tracked, why: Stop): void {
+        t.stopped = true;
+        this.clearTimer(t);
+        const log = { handle: handleTag(handle), reason: why.code };
+        const head = "Autopay stopped extending this sandbox";
+        let line: string;
+        switch (why.code) {
+            case "stop":
+                line = `${head}: bugnet_stop was called.`;
+                break;
+            case "not_running":
+                line = `${head}: it is no longer running (${why.state}).`;
+                break;
+            case "cap": {
+                const { hit } = why;
+                line =
+                    `${head}: the next ${hit.ask.minutes} min for ${usdText(hit.ask.micros)} ` +
+                    `would pass ${hit.cap} (${this.limit(hit.cap)}). ${this.spentText(hit)}.` +
+                    this.endsAt(t) +
+                    ` To let autopay go on, ${this.raiseText(hit.cap)}. Or call bugnet_extend ` +
+                    "and the user pays that extension by hand at its link.";
+                Object.assign(log, { cap: hit.cap });
+                break;
+            }
+            case "lifetime":
+                line =
+                    `${head}: it has reached the longest time a sandbox can run.` +
+                    this.endsAt(t) +
+                    " Download what you need before then.";
+                break;
+            case "payment":
+                line = `${head}. ${notPaidLine(why.why)}${this.endsAt(t)}`;
+                break;
+            case "refused":
+                line = `${head}: the extension failed (${why.detail}).${this.endsAt(t)}`;
+                break;
+            case "unconfirmed":
+                line =
+                    `${head}: it paid order ${why.step.orderId} for more time, but the ` +
+                    `extension was not confirmed (${why.detail}).${afterPaymentText(why.step)}`;
+                break;
+        }
+        this.deps.log.warn("autopay stopped", log);
+        this.note(handle, line);
+    }
+
+    // Leaves this deadline as it is, and a later deadline or a use starts auto-extend again
+    private park(handle: string, t: Tracked, why: Park): void {
+        t.parked = why;
+        this.clearTimer(t);
+        this.deps.log.info("autopay did not extend", { handle: handleTag(handle), reason: why });
+        const head = "Autopay did not extend this sandbox";
+        const cause =
+            why === "idle"
+                ? `${head}, since no call used it for ${idleMs / 60_000} minutes.`
+                : why === "no_offer"
+                  ? `${head}: no extension was on offer.`
+                  : `${head}: Bugnet's gateway did not answer.`;
+        this.note(handle, `${cause}${this.endsAt(t)} Call bugnet_extend to add time.`);
+    }
+
+    private retry(handle: string, t: Tracked, why: Park): void {
+        if (t.deadline !== null && t.deadline - this.deps.now() > retryMs + movedMs) {
+            this.deps.log.info("autopay retries", { handle: handleTag(handle), reason: why });
+            this.schedule(handle, t, this.deps.now() + retryMs);
+            return;
+        }
+        this.park(handle, t, why);
+    }
+
+    private async call(
+        name: string,
+        args: Record<string, unknown>,
+        ms: number,
+    ): Promise<CallToolResult> {
+        const r: RemoteResult = await this.deps.remote.callTool(
+            { name, arguments: args },
+            { signal: AbortSignal.timeout(ms) },
+        );
+        if (isInputRequiredResult(r)) throw new Error("input required");
+        return r as CallToolResult;
+    }
+
+    private async check(handle: string): Promise<void> {
+        const t = this.tracked.get(handle);
+        if (!t || t.stopped || t.busy) return;
+        t.busy = true;
+        try {
+            await this.checkOnce(handle, t);
+        } catch (e) {
+            this.deps.log.warn("autopay check failed", {
+                handle: handleTag(handle),
+                err: e instanceof Error ? e.message.slice(0, 200) : "unknown",
+            });
+            if (!t.stopped && t.timer === undefined) this.park(handle, t, "gateway");
+        } finally {
+            t.busy = false;
+        }
+    }
+
+    // One look 3 minutes before the deadline, extending a sandbox that runs, was used and fits
+    private async checkOnce(handle: string, t: Tracked): Promise<void> {
+        const now = this.deps.now;
+        const status = await this.call("bugnet_status", { handle }, statusTimeoutMs).catch(
+            () => null,
+        );
+        const s = status?.isError
+            ? undefined
+            : (status?.structuredContent as StatusView | undefined);
+        if (!s) return this.retry(handle, t, "gateway");
+        if (s.state !== "ready") {
+            return this.stop(handle, t, { code: "not_running", state: String(s.state) });
+        }
+        const deadline = typeof s.deadline === "string" ? Date.parse(s.deadline) : NaN;
+        if (!Number.isFinite(deadline)) return this.retry(handle, t, "gateway");
+        t.deadline = deadline;
+        this.deadlines.set(handle, deadline);
+        if (deadline - now() > extendLeadMs + movedMs) {
+            return this.schedule(handle, t, deadline - extendLeadMs);
+        }
+        if (t.stopped) return;
+        if (now() - t.lastUsed >= idleMs) return this.park(handle, t, "idle");
+        const ext = pickExtension(s.extensions, s.packageId);
+        if (ext === "lifetime") return this.stop(handle, t, { code: "lifetime" });
+        if (ext === null) return this.retry(handle, t, "no_offer");
+        const price = priceMicros(ext.priceUsd);
+        if (price === null || price <= 0) {
+            return this.stop(handle, t, { code: "refused", detail: "the extension has no price" });
+        }
+        const task = handleTask(handle);
+        const floor = paidMinutes(s, deadline, now());
+        const ask = { micros: price, minutes: ext.minutes };
+        let pre: CapHit | null;
+        try {
+            pre = (await this.capHit(task, ask, floor)).hit;
+        } catch {
+            const why: NotPaid = {
+                kind: "outcome",
+                outcome: { kind: "unavailable", reason: "autopay_ledger" },
+            };
+            return this.stop(handle, t, { code: "payment", why });
+        }
+        if (pre) return this.stop(handle, t, { code: "cap", hit: pre });
+        const args = { handle, packageId: ext.packageId, confirmPriceUsd: ext.priceUsd };
+        const first = await this.call("bugnet_extend", args, extendTimeoutMs).catch(() => null);
+        if (!first) return this.retry(handle, t, "gateway");
+        const step = paymentStep("bugnet_extend", first);
+        if (!step) {
+            if (!first.isError) return this.extended(handle, t, first, { micros: 0, minutes: 0 });
+            const detail = firstLine(first);
+            if (/longest time a sandbox can run/.test(detail)) {
+                return this.stop(handle, t, { code: "lifetime" });
+            }
+            return this.stop(handle, t, { code: "refused", detail });
+        }
+        await this.payAndRedeem(handle, t, args, first, step, { task, ask, floor, price });
+    }
+
+    private async payAndRedeem(
+        handle: string,
+        t: Tracked,
+        args: { handle: string; packageId: string; confirmPriceUsd: string },
+        first: CallToolResult,
+        step: PaymentStep,
+        o: { task: string; ask: TaskTotals; floor: number; price: number },
+    ): Promise<void> {
+        const pay = this.deps.pay;
+        const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };
+        const check = payRefusal(step, pay.origin, o.price, paymentRequired(first)!, pins);
+        if (check !== null) {
+            const why: NotPaid = {
+                kind: "check",
+                check,
+                askedMicros: step.amountMicros,
+                confirmedMicros: o.price,
+            };
+            return this.stop(handle, t, { code: "payment", why });
+        }
+        if (t.stopped) return;
+        const paidAsk = { micros: step.amountMicros, minutes: o.ask.minutes };
+        const gate = await this.reserve(o.task, step.orderId, paidAsk, o.floor);
+        if (gate.kind === "cap") return this.stop(handle, t, { code: "cap", hit: gate.hit });
+        if (gate.kind === "refused") {
+            const why: NotPaid = {
+                kind: "outcome",
+                outcome: { kind: "unavailable", reason: gate.reason },
+            };
+            return this.stop(handle, t, { code: "payment", why });
+        }
+        const { orders } = pay;
+        orders.see(orderKey("bugnet_extend", args), step);
+        orders.markTried(step.orderId);
+        const flight: Promise<PayOutcome> = pay.payer
+            ? pay.payer
+                  .pay(step, step.amountMicros, () => {})
+                  .catch((): PayOutcome => ({ kind: "unknown" }))
+            : Promise.resolve({ kind: "unavailable", reason: "key_none" });
+        orders.markPaying(step.orderId, flight);
+        const outcome = await flight;
+        orders.markPaid(step.orderId, outcome.kind === "paid" ? "paid" : "unknown");
+        await this.settle(step.orderId, outcome);
+        if (outcome.kind !== "paid" && !(await this.landed(step, outcome))) {
+            orders.forget(step.orderId);
+            const cap = signerCap(outcome);
+            if (cap !== null) {
+                const today = await this.deps.spend.spentToday().catch(() => undefined);
+                const totals = await this.deps.tasks.totals(o.task).catch(() => o.ask);
+                const hit: CapHit = { cap, ask: paidAsk, task: totals };
+                if (today !== undefined) hit.today = today;
+                return this.stop(handle, t, { code: "cap", hit });
+            }
+            return this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
+        }
+        orders.markPaid(step.orderId, "paid");
+        const redeemArgs = { ...args, orderId: step.orderId, claim: step.claim };
+        const again = await this.call("bugnet_extend", redeemArgs, extendTimeoutMs).catch(
+            () => null,
+        );
+        if (again && !again.isError) {
+            orders.drop(step.orderId);
+            return this.extended(handle, t, again, paidAsk);
+        }
+        const refusal = (again?.structuredContent as { refusal?: unknown } | undefined)?.refusal;
+        if (typeof refusal === "string" && spentRefusals.has(refusal)) orders.drop(step.orderId);
+        const detail = again ? firstLine(again) : "Bugnet's gateway did not answer";
+        return this.stop(handle, t, { code: "unconfirmed", step, detail });
+    }
+
+    // Whether the order is paid after all, reading its page when the wallet's answer was unsure
+    private async landed(
+        step: PaymentStep,
+        outcome: Exclude<PayOutcome, { kind: "paid" }>,
+    ): Promise<boolean> {
+        const unsure =
+            outcome.kind === "unknown" ||
+            (outcome.kind === "declined" && spentRefusals.has(outcome.reason));
+        if (!unsure) return false;
+        const pay = this.deps.pay;
+        const signal = AbortSignal.timeout(statusTimeoutMs);
+        const state = await pay.status(step.orderId, signal).catch(() => null);
+        if (state === "paid") return true;
+        if (state !== "settling") return false;
+        const waited = await waitPaid(
+            step.orderId,
+            { status: pay.status, ...(pay.sleep ? { sleep: pay.sleep } : {}), now: this.deps.now },
+            AbortSignal.timeout(settlingWaitMs + statusTimeoutMs),
+            () => {},
+            settlingWaitMs,
+        ).catch(() => "timeout");
+        return waited === "paid";
+    }
+
+    private async extended(
+        handle: string,
+        t: Tracked,
+        result: CallToolResult,
+        paid: TaskTotals,
+    ): Promise<void> {
+        const d = (result.structuredContent as { deadline?: unknown } | undefined)?.deadline;
+        const deadline = typeof d === "string" ? Date.parse(d) : NaN;
+        const total = await this.deps.tasks
+            .totals(handleTask(handle))
+            .catch(() => ({ micros: 0, minutes: 0 }));
+        this.deps.log.info("autopay extended", {
+            handle: handleTag(handle),
+            micros: paid.micros,
+            minutes: paid.minutes,
+            taskMicros: total.micros,
+        });
+        this.note(
+            handle,
+            `Autopay extended this sandbox by ${paid.minutes} min for ${usdText(paid.micros)} ` +
+                `(task: ${usdText(total.micros)} of ${dollars(this.deps.settings.taskMicros)} spent).`,
+        );
+        if (!Number.isFinite(deadline)) {
+            return this.schedule(handle, t, this.deps.now() + retryMs);
+        }
+        t.deadline = deadline;
+        t.parked = null;
+        this.deadlines.set(handle, deadline);
+        this.schedule(handle, t, deadline - extendLeadMs);
+    }
+}
+
+// After the text of a payment step, whose first text block is the x402 requirement, else before
+export function withNotes(
+    result: CallToolResult | InputRequiredResult,
+    lines: readonly string[],
+): CallToolResult | InputRequiredResult {
+    if (lines.length === 0 || isInputRequiredResult(result)) return result;
+    const r = result as CallToolResult;
+    const text = lines.join("\n");
+    const after = paymentRequired(r) !== null;
+    const join = (own: string) => (after ? `${own}\n${text}` : `${text}\n${own}`);
+    const content = [...r.content];
+    const kinds = content.map((c) => c.type);
+    const at = after ? kinds.lastIndexOf("text") : kinds.indexOf("text");
+    const block = content[at];
+    if (block?.type === "text") content[at] = { ...block, text: join(block.text) };
+    else content.push({ type: "text", text });
+    const out: CallToolResult = { ...r, content };
+    const sc = r.structuredContent as { message?: unknown } | undefined;
+    if (typeof sc?.message === "string")
+        out.structuredContent = { ...sc, message: join(sc.message) };
+    return out;
+}

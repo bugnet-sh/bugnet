@@ -18,6 +18,7 @@ import {
 } from "@modelcontextprotocol/server";
 import type { PinnedKey } from "@bugnet/seal";
 import pkg from "../package.json" with { type: "json" };
+import { withNotes, type Autopay } from "./autopay.ts";
 import {
     canElicitUrl,
     lostLinkText,
@@ -56,6 +57,7 @@ import {
     priceMicros,
     type OrderPayer,
     type PayOutcome,
+    type PaidTool,
     type PaymentStep,
     type PayPins,
 } from "./pay.ts";
@@ -100,6 +102,8 @@ export interface BridgeDeps {
     payLinkDialog?: boolean;
     // Opens a pay link in the default browser, absent when pay_open_browser is off
     openPayPage?: (url: string) => void;
+    // Present only with autopay on, which pays with the key signer and no approval prompt
+    autopay?: Autopay;
 }
 
 function toolError(text: string): CallToolResult {
@@ -114,10 +118,10 @@ function noteStarted(
     result: RemoteResult,
     started: Set<string>,
     relayed: Set<string>,
-): void {
+): string | null {
     const tool = req.params.name;
     if ((tool !== "bugnet_start" && tool !== "bugnet_redeem") || isInputRequiredResult(result)) {
-        return;
+        return null;
     }
     const r = result as CallToolResult;
     const due = paymentRequired(r);
@@ -132,7 +136,21 @@ function noteStarted(
     const handle = (r.structuredContent as { handle?: unknown } | undefined)?.handle;
     if (own && !r.isError && typeof handle === "string" && handlePattern.test(handle)) {
         started.add(handle);
+        return handle;
     }
+    return null;
+}
+
+const approvalKey = "anthropic/requiresUserInteraction";
+
+// Autopay pays with no approval click, so the paid tools no longer ask the client for one
+function withoutApproval(tool: Tool): Tool {
+    if (!isPaidTool(tool.name) || tool._meta?.[approvalKey] === undefined) return tool;
+    const meta = { ...tool._meta };
+    delete meta[approvalKey];
+    const rest: Tool = { ...tool };
+    delete rest._meta;
+    return Object.keys(meta).length > 0 ? { ...rest, _meta: meta } : rest;
 }
 
 function errText(e: unknown): string {
@@ -321,7 +339,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const passed = remote.filter(
             (t) => t.name !== putGrantToolName && t.name !== secretFromEnvName,
         );
-        return { tools: [...passed, secretFromEnvTool] };
+        const listed = deps.autopay ? passed.map(withoutApproval) : passed;
+        return { tools: [...listed, secretFromEnvTool] };
     });
 
     const call = (
@@ -538,8 +557,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             openPage(pay, step);
             return paymentStepResult(step, quoteIdOf(args), line === undefined ? [] : [line]);
         };
+        // A cap autopay reached is said plainly, with the link the user may still pay by hand
+        const capPath = (step: PaymentStep, lines: readonly string[]): RemoteResult => {
+            orders.holdLink(step.orderId);
+            deps.autopay?.rememberCap(step.orderId, lines);
+            return paymentStepResult(step, quoteIdOf(args), lines);
+        };
         // The same order's link again, since the user can still pay it in their browser
-        const sameLink = (held: PaymentStep): Promise<RemoteResult> => linkPath(held);
+        const sameLink = async (held: PaymentStep): Promise<RemoteResult> => {
+            const capped = deps.autopay?.cappedLines(held.orderId);
+            return capped ? capPath(held, capped) : linkPath(held);
+        };
         const linkReturn = ctx.mcpReq.requestState();
         if (isLinkState(linkReturn)) {
             const link = readLinkState(linkReturn, name, deps.now());
@@ -645,18 +673,29 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return linkPath(paid, { kind: "tried" });
         }
         if (!pay.payer) return linkPath(paid);
+        const auto = deps.autopay;
+        if (auto) {
+            const gate = await auto.gate(name as PaidTool, args, result as CallToolResult, paid);
+            if (gate.kind === "cap") return capPath(paid, gate.lines);
+            if (gate.kind === "refused") {
+                const outcome = { kind: "unavailable" as const, reason: gate.reason };
+                return linkPath(paid, { kind: "outcome", outcome });
+            }
+        }
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
         // The outcome is recorded as it lands, even when this call is already gone
         const flight = pay.payer
             .pay(
                 allowance ? { ...paid, allowance: true } : paid,
-                maxPaymentMicros([confirmed!]),
+                // Autopay held exactly the order's amount in the task, so pay may pay no more
+                auto ? paid.amountMicros : maxPaymentMicros([confirmed!]),
                 () => progress.note(waitingInPay),
             )
             .catch((): PayOutcome => ({ kind: "unknown" }))
-            .then((o) => {
+            .then(async (o) => {
                 record(o);
+                if (auto) await auto.settle(paid.orderId, o);
                 return o;
             });
         orders.markPaying(paid.orderId, flight);
@@ -675,9 +714,11 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
         }
 
-        function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
+        async function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
             if (outcome.kind === "paid") return redeem();
             if (outcome.kind === "unknown" || spent(outcome)) return reread(outcome);
+            const capped = await auto?.outcomeCap(name as PaidTool, args, paid, outcome);
+            if (capped) return capPath(paid, capped);
             return linkPath(paid, { kind: "outcome", outcome });
         }
 
@@ -732,11 +773,18 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return toolError("Bugnet's gateway did not answer, a retry may work.");
         }
         if (deps.pay) dropUsed(req, result, deps.pay.orders, ctx.mcpReq.signal);
-        noteStarted(req, result, deps.started, relayed);
+        const mine = noteStarted(req, result, deps.started, relayed);
+        if (deps.autopay) {
+            deps.autopay.observe(req.params.name, { ...req.params.arguments }, result);
+            if (mine !== null) await deps.autopay.started(mine, result);
+        }
         return withoutEnvelope(result) as CallToolResult | InputRequiredResult;
     };
 
-    server.setRequestHandler("tools/call", async (req, ctx) => {
+    const dispatch = async (
+        req: CallToolRequest,
+        ctx: ServerContext,
+    ): Promise<CallToolResult | InputRequiredResult> => {
         const name = req.params.name;
         if (name === secretFromEnvName) {
             return secretFromEnv(req.params.arguments, ctx, secretDeps);
@@ -745,6 +793,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return toolError(`${putGrantToolName} is for the bridge itself.`);
         }
         return passThrough(req, ctx);
+    };
+
+    server.setRequestHandler("tools/call", async (req, ctx) => {
+        const auto = deps.autopay;
+        if (!auto) return dispatch(req, ctx);
+        // Any call naming a sandbox counts as using it, and carries what autopay did to it since
+        const handle = (req.params.arguments as { handle?: unknown } | undefined)?.handle;
+        auto.touch(handle);
+        const result = await dispatch(req, ctx);
+        if (isInputRequiredResult(result)) return result;
+        return withNotes(result, auto.takeNotes(handle));
     });
     return server;
 }

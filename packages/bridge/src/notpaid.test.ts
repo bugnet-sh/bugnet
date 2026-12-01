@@ -27,6 +27,18 @@ describe("why the wallet on this computer did not pay", () => {
             "this pay has no curl tool.",
         ],
         [
+            { kind: "outcome", outcome: { kind: "unavailable", reason: "autopay_ledger" } },
+            "autopay could not read or write its task ledger in ~/.config/bugnet/tasks.",
+        ],
+        [
+            { kind: "outcome", outcome: { kind: "unavailable", reason: "autopay_minutes" } },
+            "autopay could not tell how many paid minutes the order buys.",
+        ],
+        [
+            { kind: "outcome", outcome: { kind: "unavailable", reason: "autopay_task" } },
+            "autopay could not tell which sandbox the order is for.",
+        ],
+        [
             { kind: "outcome", outcome: { kind: "unavailable", reason: "key_payment_cap" } },
             "the price is above max_payment_usd (key_payment_cap).",
         ],
