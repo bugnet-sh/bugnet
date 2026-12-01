@@ -122,10 +122,22 @@ describe("DevPayments by default", () => {
             expires_at: "2026-11-05T12:10:00.000Z",
         });
         expect(await dev.order({ orderId: "o_win", claim })).toEqual(r);
+        expect(Object.keys(r)).toEqual([
+            "status",
+            "orderId",
+            "orderToken",
+            "payer",
+            "kind",
+            "packageId",
+            "amountMicros",
+            "minutes",
+        ]);
+        expect((r as { minutes?: number }).minutes).toBe(60);
         const plain = await dev.order({ ...start, orderId: "o_plain" });
         expect(tokenClaims((plain as { orderToken: string }).orderToken)).not.toHaveProperty(
             "minutes",
         );
+        expect(plain).not.toHaveProperty("minutes");
     });
 
     it.each([
@@ -263,6 +275,23 @@ describe("DevPayments asking for payment", () => {
         dev.pay(a.orderId);
         const paid = await dev.order({ orderId: a.orderId, claim: a.claim!, minutes: 60 });
         expect(tokenClaims((paid as { orderToken: string }).orderToken).minutes).toBe(60);
+    });
+
+    it("echoes a window's minutes in its payment step, and nothing for other orders", async () => {
+        const dev = requiring(clock);
+        const a = created(await dev.order({ ...start, minutes: 60 }));
+        expect(a.minutes).toBe(60);
+        expect(Object.keys(a)).toEqual([
+            "status",
+            "orderId",
+            "payUrl",
+            "paymentRequired",
+            "minutes",
+            "claim",
+        ]);
+        expect(created(await dev.order({ orderId: a.orderId, claim: a.claim! })).minutes).toBe(60);
+        const plain = created(await dev.order(start));
+        expect(plain).not.toHaveProperty("minutes");
     });
 
     it("answers an unpaid order with its pay link and no claim, until 15 minutes pass", async () => {

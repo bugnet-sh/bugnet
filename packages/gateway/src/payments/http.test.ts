@@ -84,6 +84,21 @@ describe("HttpPayments.order", () => {
         ]);
     });
 
+    it("passes on the minutes Payments echoes for a window", async () => {
+        const step = {
+            status: "payment_required",
+            orderId: "ord_1",
+            payUrl: "https://pay.bugnet.sh/o/ord_1",
+            paymentRequired: { x402Version: 2, accepts: [] },
+            minutes: 60,
+            claim: "C".repeat(43),
+        };
+        const { client } = await payments({ status: 200, body: step });
+        const r = await client.order({ ...req, minutes: 60 }, sig());
+        expect(r).toEqual(step);
+        expect(r.status === "payment_required" && r.minutes).toBe(60);
+    });
+
     it("sends a window's minutes only when the request sets them", async () => {
         const { client, seen } = await payments({ status: 200, body: { status: "refused" } });
         await client.order({ ...req, minutes: 60 }, sig());

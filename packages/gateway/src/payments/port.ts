@@ -231,6 +231,8 @@ export interface AwaitingPayment {
     // The order's kind and allowance, so a local wallet can tell an allowance from sandbox time
     kind?: OrderKind;
     allowanceMicros?: number;
+    // Only for an order that holds a window, which a Payments without windows never echoes
+    minutes?: number;
 }
 
 // Start and extend, a start with allowanceMicros above 0 adds allowanceMicros, firstUse and x402
@@ -243,6 +245,8 @@ export interface PaidOrder {
     kind: PackageKind;
     packageId: string;
     amountMicros: number;
+    // Only for an order that holds a window, which a Payments without windows never echoes
+    minutes?: number;
     // Extend orders only
     handleSha256?: string;
     allowanceMicros?: number;

@@ -526,6 +526,7 @@ export class DevPayments implements Payments {
             kind,
             packageId: o.packageId,
             amountMicros: o.amountMicros,
+            ...(o.minutes !== undefined ? { minutes: o.minutes } : {}),
             ...(o.handleSha256 ? { handleSha256: o.handleSha256 } : {}),
             ...(o.settled
                 ? {
@@ -640,7 +641,6 @@ export class DevPayments implements Payments {
         return {
             status: "payment_required",
             orderId: o.orderId,
-            ...(withClaim && o.claim ? { claim: o.claim } : {}),
             payUrl,
             paymentRequired: {
                 x402Version: 2,
@@ -657,6 +657,8 @@ export class DevPayments implements Payments {
                     },
                 ],
             },
+            ...(o.minutes !== undefined ? { minutes: o.minutes } : {}),
+            ...(withClaim && o.claim ? { claim: o.claim } : {}),
         };
     }
 
