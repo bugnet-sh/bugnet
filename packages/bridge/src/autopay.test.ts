@@ -1063,6 +1063,88 @@ describe("the bridge under autopay", () => {
         expect(s.payer.calls).toHaveLength(1);
     });
 
+    it.each([
+        [
+            "the page cannot be read",
+            (): "throw" => "throw",
+            "Autopay stopped extending this sandbox: it cannot tell yet whether its payment for " +
+                "order ord_extend1 landed, so it pays nothing more. The next bugnet_extend for " +
+                "this sandbox uses that order if it did.",
+        ],
+        [
+            "the page says review",
+            (): PublicOrderState => "review",
+            "Autopay stopped extending this sandbox: its payment for order ord_extend1 is being " +
+                "checked by hand, so it pays nothing more. Tell the user before paying again.",
+        ],
+        [
+            "the page stays settling",
+            (): PublicOrderState => "settling",
+            "Autopay stopped extending this sandbox: it cannot tell yet whether its payment for " +
+                "order ord_extend1 landed, so it pays nothing more. The next bugnet_extend for " +
+                "this sandbox uses that order if it did.",
+        ],
+    ] as const)(
+        "keeps an unsure auto-extend payment held when %s, for the agent's next extension",
+        async (_n, answer, line) => {
+            const s = await started();
+            const b = await bridgeWith(s);
+            s.payer.outcome = { kind: "unknown", by: "key" };
+            s.page.answer = answer;
+            await s.clock.advance(checkAt, s.autopay);
+            expect(s.autopay.takeNotes(handle)).toEqual([
+                `${line} It ends at ${iso(testNow + 10 * minute)}.`,
+            ]);
+            // The payment did land, and the page now says so
+            s.page.answer = undefined;
+            s.remote.orders.get("ord_extend1")!.paid = true;
+            const r = await b.client.callTool({
+                name: "bugnet_extend",
+                arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+            });
+            expect(r.isError).toBeFalsy();
+            expect(s.remote.calls.filter((c) => c.name === "bugnet_extend")).toEqual([
+                {
+                    name: "bugnet_extend",
+                    args: { handle, packageId: "small-10m-more", confirmPriceUsd: "$0.003355" },
+                },
+                expect.objectContaining({
+                    args: expect.objectContaining({ orderId: "ord_extend1" }),
+                }),
+            ]);
+            expect(s.payer.calls).toHaveLength(1);
+            expect(s.box.deadline).toBe(testNow + 20 * minute);
+        },
+    );
+
+    it("keeps an unsure payment the page calls review held, and opens no new order", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unknown", by: "key" };
+        s.page.answer = () => "review";
+        await s.clock.advance(checkAt, s.autopay);
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(text(r)).toContain("Order ord_extend1 is closed");
+        expect(s.remote.calls.filter((c) => c.name === "bugnet_extend")).toHaveLength(1);
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("drops an unsure payment's hold only when its order expired", async () => {
+        const s = await started();
+        s.payer.outcome = { kind: "unknown", by: "key" };
+        s.page.answer = () => "expired";
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toBe(
+            "Autopay stopped extending this sandbox: Order ord_extend1 expired before it was " +
+                "paid, so nothing was charged. Call bugnet_extend again for a new order. It ends " +
+                `at ${iso(testNow + 10 * minute)}.`,
+        );
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toBeUndefined();
+    });
+
     it("counts bugnet_stop the moment it is sent, so a check during the stop pays nothing", async () => {
         const s = await started({ box: { deadline: testNow + 30 * minute } });
         const b = await bridgeWith(s);

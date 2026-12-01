@@ -1,6 +1,6 @@
 // Paid orders the bridge has not redeemed yet, kept in memory so a retry never pays twice
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { priceMicros, type PaymentStep } from "./pay.ts";
+import { priceMicros, type PaymentStep, type PayOutcome } from "./pay.ts";
 
 // Payments refunds a paid order nobody redeemed after 30 minutes
 export const paidOrderTtlMs = 30 * 60_000;
@@ -198,6 +198,40 @@ export class PaidOrders {
         const e = this.entries.get(orderId);
         if (e) e.tried = true;
     }
+}
+
+export function spentOutcome(outcome: PayOutcome): boolean {
+    return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
+}
+
+// Every unpaid outcome keeps the order held, on its link unless Payments called the order spent
+export function recordPay(orders: PaidOrders, orderId: string, outcome: PayOutcome): void {
+    if (outcome.kind === "paid") return orders.markPaid(orderId, "paid");
+    orders.markPaid(orderId, "unknown");
+    if (!spentOutcome(outcome)) orders.markLink(orderId);
+}
+
+export type UnsureRead =
+    "paid" | "unpaid" | "settling" | "review" | "unread" | "expired" | "unknown_order" | "refunded";
+
+// After a pay that may have paid, the order's page decides, and the hold stays unless the order
+// can no longer be paid
+export async function readUnsure(
+    orders: PaidOrders,
+    status: (orderId: string, signal: AbortSignal) => Promise<PublicOrderState | null>,
+    orderId: string,
+    signal: AbortSignal,
+): Promise<UnsureRead> {
+    const state = await status(orderId, signal).catch(() => "?" as const);
+    if (state === "?") return "unread";
+    if (state === "paid" || state === "unpaid" || state === "settling") return state;
+    // A payment under manual review may still land, so the hold stays
+    if (state === "review") {
+        orders.markPaid(orderId, "unknown");
+        return "review";
+    }
+    orders.forget(orderId);
+    return state === null ? "unknown_order" : state;
 }
 
 export async function orderStatus(

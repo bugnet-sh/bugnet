@@ -44,6 +44,9 @@ import type { Log } from "./log.ts";
 import { notPaidLine, type NotPaid } from "./notpaid.ts";
 import {
     orderKey,
+    readUnsure,
+    recordPay,
+    spentOutcome,
     spentRefusals,
     unpaidText,
     afterPaymentText,
@@ -743,29 +746,17 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             )
             .catch((): PayOutcome => ({ kind: "unknown" }))
             .then(async (o) => {
-                record(o);
+                // Recorded as it lands, so the hold holds even once the client is gone
+                recordPay(orders, paid.orderId, o);
                 if (auto) await auto.settle(paid.orderId, o);
                 return o;
             });
         orders.markPaying(paid.orderId, flight);
         return afterPay(await flight);
 
-        // Every unpaid outcome keeps the order held on its link, even once the client is gone
-        function record(outcome: PayOutcome): void {
-            if (outcome.kind === "paid") orders.markPaid(paid.orderId, "paid");
-            else {
-                orders.markPaid(paid.orderId, "unknown");
-                if (!spent(outcome)) orders.markLink(paid.orderId);
-            }
-        }
-
-        function spent(outcome: PayOutcome): boolean {
-            return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
-        }
-
         async function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
             if (outcome.kind === "paid") return redeem();
-            if (outcome.kind === "unknown" || spent(outcome)) return reread(outcome);
+            if (outcome.kind === "unknown" || spentOutcome(outcome)) return reread(outcome);
             const capped = await auto?.outcomeCap(name as PaidTool, args, paid, outcome);
             if (capped) return capPath(paid, capped);
             return linkPath(paid, { kind: "outcome", outcome });
@@ -779,23 +770,24 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         async function reread(
             outcome: Exclude<PayOutcome, { kind: "paid" }>,
         ): Promise<RemoteResult> {
-            const state = await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?");
-            if (state === "paid") return redeem();
-            // The order stays tried, so pay is never started for it again
-            if (state === "unpaid") {
-                return linkPath(paid, { kind: "outcome", outcome });
+            const read = await readUnsure(orders, pay.status, paid.orderId, ctx.mcpReq.signal);
+            switch (read) {
+                case "paid":
+                    return redeem();
+                // The order stays tried, so pay is never started for it again
+                case "unpaid":
+                    return linkPath(paid, { kind: "outcome", outcome });
+                case "settling":
+                    return waitAndRedeem(paid, false);
+                case "unread":
+                    return toolError(unpaidText("timeout", paid));
+                case "expired":
+                case "unknown_order":
+                    return toolError(unpaidText(read, paid));
+                case "review":
+                case "refunded":
+                    return toolError(unpaidText("closed", paid));
             }
-            if (state === "settling") return waitAndRedeem(paid, false);
-            if (state === "review") {
-                // A payment under manual review may still land, so the hold stays
-                orders.markPaid(paid.orderId, "unknown");
-                return toolError(unpaidText("closed", paid));
-            }
-            if (state === "?") return toolError(unpaidText("timeout", paid));
-            orders.forget(paid.orderId);
-            if (state === "expired") return toolError(unpaidText("expired", paid));
-            if (state === null) return toolError(unpaidText("unknown_order", paid));
-            return toolError(unpaidText("closed", paid));
         }
     };
 

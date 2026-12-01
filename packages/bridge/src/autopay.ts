@@ -10,7 +10,15 @@ import { freesReservation } from "./keypay.ts";
 import { waitPaid } from "./linkpay.ts";
 import { handleTag, type Log } from "./log.ts";
 import { notPaidLine, type NotPaid } from "./notpaid.ts";
-import { afterPaymentText, orderKey, spentRefusals } from "./orders.ts";
+import {
+    afterPaymentText,
+    orderKey,
+    readUnsure,
+    recordPay,
+    spentOutcome,
+    spentRefusals,
+    unpaidText,
+} from "./orders.ts";
 import {
     payRefusal,
     paymentStep,
@@ -211,7 +219,10 @@ type Stop =
     | { code: "lifetime" }
     | { code: "payment"; why: NotPaid }
     | { code: "refused"; detail: string }
-    | { code: "unconfirmed"; step: PaymentStep; detail: string };
+    | { code: "unconfirmed"; step: PaymentStep; detail: string }
+    | { code: "unsure"; step: PaymentStep }
+    | { code: "review"; step: PaymentStep }
+    | { code: "gone"; text: string };
 
 type Park = "idle" | "gateway" | "no_offer" | "busy";
 
@@ -628,6 +639,20 @@ export class Autopay {
             case "refused":
                 line = `${head}: the extension failed (${why.detail}).${this.endsAt(t)}`;
                 break;
+            case "unsure":
+                line =
+                    `${head}: it cannot tell yet whether its payment for order ` +
+                    `${why.step.orderId} landed, so it pays nothing more. The next bugnet_extend ` +
+                    `for this sandbox uses that order if it did.${this.endsAt(t)}`;
+                break;
+            case "review":
+                line =
+                    `${head}: its payment for order ${why.step.orderId} is being checked by hand, ` +
+                    `so it pays nothing more. Tell the user before paying again.${this.endsAt(t)}`;
+                break;
+            case "gone":
+                line = `${head}: ${why.text}${this.endsAt(t)}`;
+                break;
             case "unconfirmed":
                 line =
                     `${head}: it paid order ${why.step.orderId} for more time, but the ` +
@@ -826,21 +851,12 @@ export class Autopay {
             : Promise.resolve({ kind: "unavailable", reason: "key_none" });
         orders.markPaying(step.orderId, flight);
         const outcome = await flight;
-        orders.markPaid(step.orderId, outcome.kind === "paid" ? "paid" : "unknown");
+        recordPay(orders, step.orderId, outcome);
         await this.settle(step.orderId, outcome);
-        if (outcome.kind !== "paid" && !(await this.landed(step, outcome))) {
-            orders.forget(step.orderId);
-            const cap = signerCap(outcome);
-            if (cap !== null) {
-                const today = await this.deps.spend.spentToday().catch(() => undefined);
-                const totals = await this.deps.tasks.totals(o.task).catch(() => o.ask);
-                const hit: CapHit = { cap, ask: paidAsk, task: totals };
-                if (today !== undefined) hit.today = today;
-                return this.stop(handle, t, { code: "cap", hit });
-            }
-            return this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
+        if (outcome.kind !== "paid") {
+            if (!(await this.landed(handle, t, step, outcome, o.task, paidAsk))) return;
+            orders.markPaid(step.orderId, "paid");
         }
-        orders.markPaid(step.orderId, "paid");
         const redeemArgs = { ...args, orderId: step.orderId, claim: step.claim };
         const again = await this.call("bugnet_extend", redeemArgs, extendTimeoutMs).catch(
             () => null,
@@ -855,28 +871,74 @@ export class Autopay {
         return this.stop(handle, t, { code: "unconfirmed", step, detail });
     }
 
-    // Whether the order is paid after all, reading its page when the wallet's answer was unsure
+    // Whether an unpaid outcome paid after all, read as the agent's paid calls read it, stopping
+    // auto-extend when it did not while the order stays held for the agent's next extension
     private async landed(
+        handle: string,
+        t: Tracked,
         step: PaymentStep,
         outcome: Exclude<PayOutcome, { kind: "paid" }>,
+        task: string,
+        ask: TaskTotals,
     ): Promise<boolean> {
-        const unsure =
-            outcome.kind === "unknown" ||
-            (outcome.kind === "declined" && spentRefusals.has(outcome.reason));
-        if (!unsure) return false;
         const pay = this.deps.pay;
+        if (outcome.kind !== "unknown" && !spentOutcome(outcome)) {
+            const cap = signerCap(outcome);
+            if (cap === null) {
+                this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
+                return false;
+            }
+            const today = await this.deps.spend.spentToday().catch(() => undefined);
+            const totals = await this.deps.tasks.totals(task).catch(() => ask);
+            const hit: CapHit = { cap, ask, task: totals };
+            if (today !== undefined) hit.today = today;
+            this.stop(handle, t, { code: "cap", hit });
+            return false;
+        }
         const signal = AbortSignal.timeout(statusTimeoutMs);
-        const state = await pay.status(step.orderId, signal).catch(() => null);
-        if (state === "paid") return true;
-        if (state !== "settling") return false;
-        const waited = await waitPaid(
-            step.orderId,
-            { status: pay.status, ...(pay.sleep ? { sleep: pay.sleep } : {}), now: this.deps.now },
-            AbortSignal.timeout(settlingWaitMs + statusTimeoutMs),
-            () => {},
-            settlingWaitMs,
-        ).catch(() => "timeout");
-        return waited === "paid";
+        const read = await readUnsure(pay.orders, pay.status, step.orderId, signal);
+        switch (read) {
+            case "paid":
+                return true;
+            case "settling": {
+                const waited = await waitPaid(
+                    step.orderId,
+                    {
+                        status: pay.status,
+                        now: this.deps.now,
+                        ...(pay.sleep ? { sleep: pay.sleep } : {}),
+                    },
+                    AbortSignal.timeout(settlingWaitMs + statusTimeoutMs),
+                    () => {},
+                    settlingWaitMs,
+                ).catch(() => "timeout" as const);
+                if (waited === "paid") return true;
+                if (waited === "expired" || waited === "unknown_order") {
+                    pay.orders.forget(step.orderId);
+                    this.stop(handle, t, { code: "gone", text: unpaidText(waited, step) });
+                    return false;
+                }
+                pay.orders.markPaid(step.orderId, "unknown");
+                this.stop(handle, t, { code: "unsure", step });
+                return false;
+            }
+            case "unread":
+                this.stop(handle, t, { code: "unsure", step });
+                return false;
+            case "review":
+                this.stop(handle, t, { code: "review", step });
+                return false;
+            case "unpaid":
+                this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
+                return false;
+            case "expired":
+            case "unknown_order":
+                this.stop(handle, t, { code: "gone", text: unpaidText(read, step) });
+                return false;
+            case "refunded":
+                this.stop(handle, t, { code: "gone", text: unpaidText("closed", step) });
+                return false;
+        }
     }
 
     private async extended(
