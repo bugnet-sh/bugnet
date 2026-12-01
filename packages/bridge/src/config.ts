@@ -141,7 +141,13 @@ const signerSchema = z
         // Pays starts, extensions and allowances with no approval prompt, within the task caps
         autopay: z.boolean().default(false),
         task_usd: z.number().positive().max(dailyCeilingUsd).default(5),
-        task_hours: z.number().positive().max(taskHoursCeiling).default(4),
+        // Whole minutes, floored so the cap never rounds up
+        task_hours: z
+            .number()
+            .positive()
+            .max(taskHoursCeiling)
+            .refine((h) => Math.floor(h * 60) >= 1, "at least one minute")
+            .default(4),
     })
     .refine((s) => !s.pay_to.some((a) => s.allowance_pay_to.includes(a)), {
         path: ["allowance_pay_to"],
@@ -166,7 +172,7 @@ const signerSchema = z
         walletEnv: s.wallet_env ?? null,
         autopay: s.autopay,
         taskMicros: Math.round(s.task_usd * 1_000_000),
-        taskMinutes: Math.round(s.task_hours * 60),
+        taskMinutes: Math.floor(s.task_hours * 60),
     }));
 
 export type SignerSettings = z.infer<typeof signerSchema>;

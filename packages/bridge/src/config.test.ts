@@ -337,6 +337,15 @@ describe("signer settings", () => {
         });
     });
 
+    it("floors task_hours to whole minutes, so a cap never rounds up", async () => {
+        const home = join(dir, "home");
+        // 0.33 h is 19.8 min, so a second 10-minute block must not fit
+        await write('autopay = true\npay_signer = "key"\ntask_hours = 0.33\n');
+        expect(loadSignerSettings(home).taskMinutes).toBe(19);
+        await write('autopay = true\npay_signer = "key"\ntask_hours = 0.0166\n');
+        expect(() => loadSignerSettings(home)).toThrow(/task_hours: at least one minute/);
+    });
+
     it("reads the autopay settings only from the fixed file", async () => {
         const home = join(dir, "home");
         const other = join(dir, "other.toml");
