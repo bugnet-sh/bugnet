@@ -443,9 +443,43 @@ describe("bugnet_assess with the router's estimator", () => {
             }),
         );
         expect(on.expectedMinutes?.description).toBe(
-            "Your estimate of the whole task in minutes, so the quote can price one payment " +
-                "for all of it",
+            "Your estimate of the task in minutes, so the quote can price one payment for it, " +
+                "up to the longest window",
         );
+    });
+
+    it("keeps the extensions after a window capped below the work", async () => {
+        const capped = floored({
+            options: [
+                {
+                    ...option("gpu-l", 1_800_000n, 1, 65536, 200),
+                    fits: true,
+                    extensionsNeeded: 7,
+                    extensionPackageId: "gpu-l-more",
+                    totalPriceMicros: 14_400_000n,
+                    windowMinutes: 90,
+                    windowPriceMicros: 5_350_000n,
+                    maxWindowMinutes: 90,
+                },
+            ],
+            floor: {
+                resources: { vcpu: 8, memoryMib: 40960, diskGib: 80, gpuCount: 1 },
+                minutes: 240,
+                gpu: GpuNeed.REQUIRED,
+            },
+        });
+        const on = await assessLonger({ estimate: () => capped }, "[payments]\nwindows = true");
+        const lines = on.text.split("\n");
+        expect(lines).toContain(
+            "Recommended package: gpu-l, 4 vCPU / 64 GiB / 1 GPU, 30 min, $1.80 USDC, 90 min in " +
+                "one payment: $5.35 (the longest window), then 5 extensions of gpu-l-more.",
+        );
+        expect(lines).toContain(
+            "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
+                "confirmPriceUsd. The longest window ends before the work does, so tell the user " +
+                "the extensions after it too.",
+        );
+        expect(on.text).not.toMatch(/Extend only if the work runs over/);
     });
 
     it("keeps the assessor's sizing for what the router's floor leaves unknown", async () => {

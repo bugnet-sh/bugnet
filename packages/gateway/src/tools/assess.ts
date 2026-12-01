@@ -142,10 +142,7 @@ function quoteLines(quote: BuiltQuote | null, opts: RenderOptions): string[] {
         const size = pkg ? `, ${describeSize(pkg)}, ${pkg.minutes} min` : "";
         const why = rec.why ? `, because ${rec.why}` : "";
         const n = rec.extensionsNeeded;
-        const window =
-            rec.windowMinutes !== undefined && rec.windowPriceUsd !== undefined
-                ? windowText(rec.windowMinutes, rec.windowPriceUsd)
-                : null;
+        const window = windowText(rec);
         const total = window
             ? `, ${window}`
             : n > 0
@@ -167,7 +164,9 @@ function quoteLines(quote: BuiltQuote | null, opts: RenderOptions): string[] {
     }
     for (const w of q.warnings) lines.push(`Warning: ${w}.`);
     if (open.length > 0) lines.push(`quoteId (valid ${opts.ttlMinutes ?? 10} min): ${q.quoteId}`);
-    if (open.length > 0 && rec?.windowMinutes !== undefined) lines.push(windowGuide);
+    if (open.length > 0 && rec?.windowMinutes !== undefined) {
+        lines.push(windowGuide(rec.windowCovers !== false, opts.x402Enabled === true));
+    }
     return lines;
 }
 

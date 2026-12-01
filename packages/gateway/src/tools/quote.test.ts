@@ -812,7 +812,7 @@ describe("bugnet_quote with payment windows", () => {
         ]);
     });
 
-    it("gives the recommended package's window and asks the agent for its whole estimate", async () => {
+    it("gives the recommended package's window and asks the agent for its estimate", async () => {
         const { client } = await setup(answer(windowed({ recommendedPackageId: "small-10m" })), on);
         const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 30 });
         expect(r.structured.recommended).toEqual({
@@ -822,6 +822,7 @@ describe("bugnet_quote with payment windows", () => {
             extensionsNeeded: 2,
             windowMinutes: 30,
             windowPriceUsd: "$0.1205",
+            windowCovers: true,
         });
         expect(r.text.split("\n")).toContain(
             "- small-10m: 2 vCPU / 2 GiB, 10 min, $0.05 USDC (recommended), 30 min in one " +
@@ -832,8 +833,8 @@ describe("bugnet_quote with payment windows", () => {
         const props = (t?.inputSchema as { properties: Record<string, { description?: string }> })
             .properties;
         expect(props.expectedMinutes?.description).toBe(
-            "Your estimate of the whole task in minutes, so the quote can price one payment " +
-                "for all of it",
+            "Your estimate of the task in minutes, so the quote can price one payment for it, " +
+                "up to the longest window",
         );
     });
 
@@ -855,5 +856,99 @@ describe("bugnet_quote with payment windows", () => {
         expect(pkg(r.structured, "small-10m")).not.toHaveProperty("windowMinutes");
         expect(r.text).not.toMatch(/in one payment/);
         expect(r.text).not.toContain(guide);
+    });
+
+    // A 240-minute task on small-10m, whose longest window is 120 minutes
+    function capped(extensionsNeeded = 23): Init {
+        return sized({
+            options: [
+                packageOption("small-10m", 50_000n, {
+                    fits: true,
+                    extensionsNeeded,
+                    extensionPackageId: "more-10m",
+                    totalPriceMicros: 1_200_000n,
+                    windowMinutes: 120,
+                    windowPriceMicros: 39_500n,
+                    maxWindowMinutes: 120,
+                }),
+            ],
+            floor: { resources: resources(2, 1536, 8), minutes: 240, gpu: GpuNeed.NONE },
+            recommendedPackageId: "small-10m",
+        });
+    }
+    const cappedGuide =
+        "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
+        "confirmPriceUsd. The longest window ends before the work does, so tell the user the " +
+        "extensions after it too.";
+
+    it("keeps the extensions after a window capped below the work", async () => {
+        const { client } = await setup(answer(capped()), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 240 });
+        const lines = r.text.split("\n");
+        expect(lines).toContain(
+            "- small-10m: 2 vCPU / 2 GiB, 10 min, $0.05 USDC (recommended), 120 min in one " +
+                "payment: $0.0395 (the longest window), then 12 extensions of more-10m",
+        );
+        expect(lines).toContain(cappedGuide);
+        expect(r.text).not.toContain(guide);
+        expect(r.text).not.toMatch(/Extend only if the work runs over/);
+        expect(pkg(r.structured, "small-10m")).toEqual(
+            expect.objectContaining({
+                windowMinutes: 120,
+                windowCovers: false,
+                extensionsAfterWindow: 12,
+            }),
+        );
+        expect(r.structured.recommended).toEqual(
+            expect.objectContaining({
+                windowMinutes: 120,
+                windowCovers: false,
+                extensionsAfterWindow: 12,
+                extensionPackageId: "more-10m",
+            }),
+        );
+    });
+
+    it("names no count when the router's extensions last another length", async () => {
+        const { client } = await setup(answer(capped(5)), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { expectedMinutes: 240 });
+        expect(r.text.split("\n")).toContain(
+            "- small-10m: 2 vCPU / 2 GiB, 10 min, $0.05 USDC (recommended), 120 min in one " +
+                "payment: $0.0395 (the longest window), then extensions of more-10m",
+        );
+        expect(pkg(r.structured, "small-10m")).not.toHaveProperty("extensionsAfterWindow");
+    });
+
+    it("shows no window when the router's window is the package's own minutes", async () => {
+        // An estimate with no expected minutes, and GPU windows capped at the package's 10
+        const own = (init: Init = {}): Init => {
+            const base = sized(init);
+            base.options = (base.options ?? []).map((o) => ({
+                ...o,
+                windowMinutes: o.minutes ?? 10,
+                windowPriceMicros: BigInt(o.priceMicros ?? 0),
+                maxWindowMinutes: o.minutes ?? 10,
+            }));
+            return base;
+        };
+        const off = await setup(answer(sized()));
+        const r0 = await callTool<Quote>(off.client, "bugnet_quote", { workload: "tests" });
+        const { client } = await setup(answer(own()), on);
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        expect(r.text).toBe(r0.text);
+        expect(r.text).toMatch(/\$0\.13 in all with 2 extensions of more-10m/);
+        expect(r.text).not.toMatch(/in one payment|window/);
+        expect(pkg(r.structured, "small-10m")).not.toHaveProperty("windowMinutes");
+        expect(pkg(r.structured, "small-10m").maxWindowMinutes).toBe(10);
+    });
+
+    it("adds the x402 allowance and fee to the guide when x402 is on", async () => {
+        const { client } = await setup(answer(windowed()), `${on}\n[x402]\nenabled = true`);
+        const r = await callTool<Quote>(client, "bugnet_quote", { workload: "tests" });
+        expect(r.text.split("\n")).toContain(
+            "To buy a window in one payment, pass its minutes to bugnet_start and its price, " +
+                "plus any x402 allowance and fee, as confirmPriceUsd. Extend only if the work " +
+                "runs over, since stopping early refunds nothing.",
+        );
     });
 });

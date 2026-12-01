@@ -135,26 +135,47 @@ export interface PackageView extends QuotedPackage {
     windowPriceMicros?: number;
     windowPriceUsd?: string;
     maxWindowMinutes?: number;
+    // With a floor, whether the window lasts the work, and the extensions after it when not
+    windowCovers?: boolean;
+    extensionsAfterWindow?: number;
+}
+
+// The extensions after the window, counted only while they last as long as the router counts them
+function afterWindow(o: PackageOption, floorMinutes: number): Partial<PackageView> {
+    const n = o.extensionsNeeded;
+    const m = o.minutes;
+    if (n <= 0 || m <= 0 || Math.ceil((floorMinutes - m) / m) !== n) return {};
+    return { extensionsAfterWindow: Math.ceil((floorMinutes - o.windowMinutes) / m) };
 }
 
 // The window one payment buys, shown only when it is longer than the package and has a price
-function windowView(o: PackageOption, windows: boolean): Partial<PackageView> {
+function windowView(
+    o: PackageOption,
+    windows: boolean,
+    floorMinutes: number | null,
+): Partial<PackageView> {
     if (!windows) return {};
-    const longer = o.windowMinutes > o.minutes && o.windowPriceMicros > 0n;
+    const max = o.maxWindowMinutes > 0 ? { maxWindowMinutes: o.maxWindowMinutes } : {};
+    if (o.windowMinutes <= o.minutes || o.windowPriceMicros <= 0n) return max;
     const price = Number(o.windowPriceMicros);
-    return {
-        ...(longer
-            ? {
-                  windowMinutes: o.windowMinutes,
-                  windowPriceMicros: price,
-                  windowPriceUsd: usd(price),
-              }
-            : {}),
-        ...(o.maxWindowMinutes > 0 ? { maxWindowMinutes: o.maxWindowMinutes } : {}),
+    const view = {
+        windowMinutes: o.windowMinutes,
+        windowPriceMicros: price,
+        windowPriceUsd: usd(price),
+        ...max,
     };
+    if (floorMinutes === null || floorMinutes <= 0) return view;
+    // The router caps the window at the longest one a server takes, so it may end before the work
+    if (o.windowMinutes >= floorMinutes) return { ...view, windowCovers: true };
+    return { ...view, windowCovers: false, ...afterWindow(o, floorMinutes) };
 }
 
-function packageView(o: PackageOption, sized: boolean, windows: boolean): PackageView {
+function packageView(
+    o: PackageOption,
+    sized: boolean,
+    windows: boolean,
+    floorMinutes: number | null,
+): PackageView {
     const total = sized && o.totalPriceMicros > 0n ? Number(o.totalPriceMicros) : null;
     const p = quoted(o);
     return {
@@ -168,17 +189,43 @@ function packageView(o: PackageOption, sized: boolean, windows: boolean): Packag
         ...(sized && o.extensionPackageId ? { extensionPackageId: o.extensionPackageId } : {}),
         totalPriceMicros: total ?? p.priceMicros,
         totalPriceUsd: usd(total ?? p.priceMicros),
-        ...windowView(o, windows),
+        ...windowView(o, windows, floorMinutes),
     };
 }
 
-export function windowText(minutes: number, priceUsd: string): string {
-    return `${minutes} min in one payment: ${priceUsd}`;
+export interface WindowShown {
+    windowMinutes?: number | undefined;
+    windowPriceUsd?: string | undefined;
+    windowCovers?: boolean | undefined;
+    extensionsAfterWindow?: number | undefined;
+    extensionPackageId?: string | undefined;
 }
 
-export const windowGuide =
-    "To buy a window in one payment, pass its minutes to bugnet_start and its price as " +
-    "confirmPriceUsd. Extend only if the work runs over, since stopping early refunds nothing.";
+// The window's price, and past the longest window the extensions the work still needs
+export function windowText(w: WindowShown): string | null {
+    if (w.windowMinutes === undefined || w.windowPriceUsd === undefined) return null;
+    const base = `${w.windowMinutes} min in one payment: ${w.windowPriceUsd}`;
+    if (w.windowCovers !== false) return base;
+    const n = w.extensionsAfterWindow;
+    const count = n !== undefined ? `${n} extension${n === 1 ? "" : "s"}` : "extensions";
+    const then =
+        w.extensionPackageId !== undefined && n !== 0
+            ? `, then ${count} of ${w.extensionPackageId}`
+            : "";
+    return `${base} (the longest window)${then}`;
+}
+
+export function windowGuide(covers: boolean, x402: boolean): string {
+    const price = x402 ? "its price, plus any x402 allowance and fee," : "its price";
+    return (
+        `To buy a window in one payment, pass its minutes to bugnet_start and ${price} as ` +
+        "confirmPriceUsd. " +
+        (covers
+            ? "Extend only if the work runs over, since stopping early refunds nothing."
+            : "The longest window ends before the work does, so tell the user the extensions " +
+              "after it too.")
+    );
+}
 
 /* Gateway sizing */
 
@@ -319,6 +366,10 @@ export interface Recommended {
     why?: string;
     windowMinutes?: number;
     windowPriceUsd?: string;
+    windowCovers?: boolean;
+    extensionsAfterWindow?: number;
+    // Only with a window that ends before the work, so the line can name what follows it
+    extensionPackageId?: string;
 }
 
 export interface BuiltQuote {
@@ -387,6 +438,13 @@ function recommendation(
         ...(v.windowMinutes !== undefined && v.windowPriceUsd !== undefined
             ? { windowMinutes: v.windowMinutes, windowPriceUsd: v.windowPriceUsd }
             : {}),
+        ...(v.windowCovers !== undefined ? { windowCovers: v.windowCovers } : {}),
+        ...(v.extensionsAfterWindow !== undefined
+            ? { extensionsAfterWindow: v.extensionsAfterWindow }
+            : {}),
+        ...(v.windowCovers === false && v.extensionPackageId
+            ? { extensionPackageId: v.extensionPackageId }
+            : {}),
     });
     if (est.basis !== EstimateBasis.UNSPECIFIED) {
         const pick = available.find((v) => v.id === est.recommendedPackageId);
@@ -411,13 +469,13 @@ function packageLine(p: PackageView, rec: Recommended | null): string {
             ? `, does not fit${p.shortOn.length > 0 ? `, short on ${p.shortOn.join(" and ")}` : ""}`
             : "";
     const n = p.extensionsNeeded;
-    const extended =
-        p.windowMinutes !== undefined && p.windowPriceUsd !== undefined
-            ? `, ${windowText(p.windowMinutes, p.windowPriceUsd)}`
-            : n > 0
-              ? `, ${p.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}` +
-                (p.extensionPackageId ? ` of ${p.extensionPackageId}` : "")
-              : "";
+    const window = windowText(p);
+    const extended = window
+        ? `, ${window}`
+        : n > 0
+          ? `, ${p.totalPriceUsd} in all with ${n} extension${n > 1 ? "s" : ""}` +
+            (p.extensionPackageId ? ` of ${p.extensionPackageId}` : "")
+          : "";
     return (
         `- ${p.id}: ${describeSize(p)}, ${p.minutes} min, ${p.priceUsd} USDC` +
         (rec?.packageId === p.id ? " (recommended)" : "") +
@@ -482,7 +540,9 @@ export async function buildQuote(
     const floor = floorView(est);
     const gpuAsked = requirements.gpu || floor?.gpu === "recommended" || floor?.gpu === "required";
     const views = est.options
-        .map((o) => packageView(o, floor !== null, deps.config.payments.windows))
+        .map((o) =>
+            packageView(o, floor !== null, deps.config.payments.windows, floor?.minutes ?? null),
+        )
         // GPU packages only crowd a quote that asks for no GPU
         .filter((v) => gpuAsked || v.gpuCount === 0)
         .map((v) =>
@@ -535,6 +595,7 @@ export async function buildQuote(
     const ttl = Math.round(deps.config.limits.quote_ttl / 60_000);
     const wants = needs.filter((n) => args.needs?.includes(n));
     const startable = available.length > 0;
+    const shown = available.filter((v) => v.windowMinutes !== undefined);
     const first = headline(available.length, views, wants);
     const text = [
         first,
@@ -548,7 +609,12 @@ export async function buildQuote(
         floor ? `Sizing: ${floorText(floor)}.` : "",
         ...warnings.map((w) => `Warning: ${w}.`),
         startable ? `quoteId (valid ${ttl} min): ${quoteId}` : "",
-        available.some((v) => v.windowMinutes !== undefined) ? windowGuide : "",
+        shown.length > 0
+            ? windowGuide(
+                  shown.every((v) => v.windowCovers !== false),
+                  deps.config.x402.enabled,
+              )
+            : "",
         startable ? "Tell the user the price and get their go-ahead before bugnet_start." : "",
     ]
         .filter(Boolean)
@@ -613,7 +679,8 @@ const entryCommandBytes = 1000;
 
 // Described only with [payments] windows on, since no window can be bought while they are off
 export const expectedMinutesWords =
-    "Your estimate of the whole task in minutes, so the quote can price one payment for all of it";
+    "Your estimate of the task in minutes, so the quote can price one payment for it, up to the " +
+    "longest window";
 
 export function expectedMinutesInput(windows: boolean) {
     const field = z.number().int().min(1).max(1440).optional();
