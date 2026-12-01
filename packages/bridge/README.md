@@ -20,7 +20,7 @@ Most people do not. Every client that speaks Streamable HTTP can use
 
 Use the bridge when you want one of these:
 
-- **Paying from the `pay` wallet on your computer.** When a paid call needs a payment, the bridge has [`pay`](https://pay.sh) pay it after you approve with Touch ID, then finishes the order. It pays only links on `pay.bugnet.sh`, on Solana mainnet, up to the price you approved.
+- **Paying from the `pay` wallet on your computer.** When a paid call needs a payment, the bridge has [`pay`](https://pay.sh) pay it after you approve with Touch ID, then finishes the order. It pays only links on `pay.bugnet.sh`, on Solana mainnet, up to the price you approved. When pay does not pay, the bridge shows you the order's pay link instead.
 - **To add secrets from your machine.** The bridge adds the tool `bugnet_secret_from_env`, which
   reads a token from an environment variable, a `.env` file or the macOS keychain, and seals it
   before it leaves your computer.
@@ -112,6 +112,7 @@ secrets_timeout = "30s"                     # longest wait to store one secret
 pay_command = "pay"                         # the pay CLI that pays from this machine, "" for none
 pay_origin = "https://pay.bugnet.sh"        # the only pay link origin it pays, https or http on this machine
 pay_link_dialog = false                     # true opens pay links in the client's URL dialog, which waits for a click
+pay_open_browser = "auto"                   # opens the pay page after pay did not pay: "auto", true or false
 ```
 
 The bridge refuses plain `http` to any other machine, so a sandbox handle never crosses the
@@ -143,17 +144,46 @@ bridge pays it:
 
 It pays an order at most once. If your client stops waiting, the bridge keeps the paid order for
 30 minutes and uses it on the next call for the same size, or the next x402 allowance call for the
-same sandbox, instead of paying again. Without `pay`, or with `pay_command = ""`, the pay link
-leads the payment step, so your client shows it, and the agent calls `bugnet_redeem` at once.
-Its first call waits 20 seconds and, if you have not paid yet, gives the link back for the agent
-to show. The next call waits up to 10 minutes and goes on by itself as soon as you pay in the
-browser. With `pay_link_dialog = true`, a client that can open
-links shows the link in its own dialog instead, and goes on only once you answer that dialog.
+same sandbox, instead of paying again.
+
+### When pay does not pay
+
+pay does not pay when you cancel Touch ID or leave it unanswered for 5 minutes, when the wallet
+holds too little USDC (`payment_invalid`), when pay cannot start or Payments refuses the payment,
+or when the bridge's own checks stop it: a price above the one you approved, a payment to a wallet
+`~/.config/bugnet/mcp.toml` does not pin, or anything but USDC on Solana mainnet. Then, and always
+without `pay` or with `pay_command = ""`, you pay the order at its pay link in your browser, with
+any Solana wallet holding USDC.
+
+- **Claude Code**, and any client on the 2025-11-25 protocol that takes URL prompts, shows the link
+  as its own prompt in the same call. Accept it and pay in the browser. Once the payment lands the
+  prompt closes by itself and the call goes on to start the sandbox, add the time or fund the
+  allowance, with no step for the agent. The bridge watches the order for up to 10 minutes. If you
+  close the prompt, or the time runs out, the agent gets the link to show you. Claude Code closes
+  such a prompt by itself only on the 2025-11-25 protocol, so the bridge serves it that protocol.
+- **Other clients** get the payment step for the agent to show you. It starts with one line saying
+  why pay did not pay, when pay tried, then `Pay $X USDC here: <link>`. The agent then calls
+  `bugnet_redeem`: its first call waits 20 seconds and, if you have not paid yet, gives the link
+  back, and the next waits up to 10 minutes and goes on by itself as soon as you pay. With
+  `pay_link_dialog = true`, a client on the 2026 protocol that can open links shows the link in
+  its own dialog instead, and goes on only once you answer that dialog.
+
+The order stays held on its link for 30 minutes. Calling the same tool again with the same terms
+(the package, and a start's `minutes`) gives you the same order and link, never a second order or
+a second Touch ID.
+
+With `pay_open_browser` on, the bridge also opens that link in your default browser, once per
+order, when a client without the prompt gets the payment step. `"auto"`, the default, is on for a
+Mac desktop: macOS, neither `SSH_CONNECTION` nor `SSH_TTY` set, and `CI` unset. `true` turns it on
+anywhere `open` or `xdg-open` exists, and `false` turns it off. It opens a link only after pay has
+finished with the order, and only a link on `pay_origin` at the order's own path, run without a
+shell.
 
 ### Paying from a local wallet file
 
-Instead of `pay`, the bridge can sign Bugnet orders itself from a Solana key, with no prompt. It
-takes the key one of three ways, simplest first:
+Instead of `pay`, the bridge can sign Bugnet orders itself from a Solana key, with no wallet prompt
+and no Touch ID. Your client still asks you before each paid call, as it does for any tool that
+costs money. It takes the key one of three ways, simplest first:
 
 1. **The key in your project's `.env`.** Add a line such as `BUGNET_WALLET_KEY=<key>` to the
    `.env` in the folder the bridge runs in (the project folder, for a client that starts it
@@ -200,7 +230,7 @@ only `key_wallet_env_missing`, `key_wallet_env_invalid`, `key_wallet_env_file`, 
 `key_inside_cwd` or `key_no_home`. Every cap, pin and check below applies the same.
 
 Setting `pay_signer = "key"` is your approval for the agent to spend from this wallet, within the
-caps and with no prompt: it pays sandbox time, and by default x402 allowances too
+caps and with no wallet prompt (your client still asks before each paid call): it pays sandbox time, and by default x402 allowances too
 (`bugnet_x402_budget`, or `bugnet_start` with an allowance). With `key_pays_allowances = false` an
 allowance goes to `pay` instead, or to the pay link without `pay`. With `allowance_pay_to` unset,
 Touch ID (or pay's in-client prompt) is the only check on an allowance sent to `pay`, since no
