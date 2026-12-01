@@ -18,6 +18,7 @@ import {
     testPayments,
     type RouterImpl,
 } from "./testing/harness.ts";
+import type { RouterClient } from "./router.ts";
 import type { Deps, Register } from "./tools/common.ts";
 import { handleTag } from "./tools/common.ts";
 import { recordToolCall } from "./sessionevents.ts";
@@ -25,32 +26,40 @@ import { recordToolCall } from "./sessionevents.ts";
 function setup(impl: RouterImpl, append?: RouterImpl["appendSessionEvents"]) {
     const sent: AppendSessionEventsRequest[] = [];
     const { log, lines } = recordingLog();
+    const router = fakeRouter({
+        ...impl,
+        ...(append === undefined
+            ? {
+                  appendSessionEvents: (req: AppendSessionEventsRequest) => {
+                      sent.push(req);
+                      return { rejected: [] };
+                  },
+              }
+            : { appendSessionEvents: append }),
+    });
+    // The gateway starts each send before it answers, so a test counts them and awaits each one
+    const sends: Promise<unknown>[] = [];
     const deps = testDeps({
-        router: fakeRouter({
-            ...impl,
-            ...(append === undefined
-                ? {
-                      appendSessionEvents: (req: AppendSessionEventsRequest) => {
-                          sent.push(req);
-                          return { rejected: [] };
-                      },
-                  }
-                : { appendSessionEvents: append }),
-        }),
+        router: {
+            ...router,
+            appendSessionEvents: (...a: Parameters<RouterClient["appendSessionEvents"]>) => {
+                const send = router.appendSessionEvents(...a);
+                sends.push(send);
+                return send;
+            },
+        },
         log,
     });
-    return { deps, sent, lines };
+    return { deps, sent, sends, lines };
 }
-
-const settle = () => new Promise((r) => setTimeout(r, 50));
 
 describe("session events", () => {
     it("sends one event for a call that names a sandbox, with no arguments in it", async () => {
-        const { deps, sent } = setup({ getPlacement: () => ({ placement: placement() }) });
+        const { deps, sent, sends } = setup({ getPlacement: () => ({ placement: placement() }) });
         const r = await callTool(await connectTools(deps), "bugnet_status", { handle: testHandle });
         expect(r.isError).toBe(false);
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
-        await settle();
+        expect(sends).toHaveLength(1);
+        await Promise.all(sends);
         expect(sent).toHaveLength(1);
         const req = sent[0] as AppendSessionEventsRequest;
         expect(req.handle).toBe(testHandle);
@@ -65,14 +74,15 @@ describe("session events", () => {
     });
 
     it("sends the gateway's error kind as the outcome of a failed call", async () => {
-        const { deps, sent } = setup({
+        const { deps, sent, sends } = setup({
             getPlacement: () => {
                 throw routerError(Code.PermissionDenied);
             },
         });
         const r = await callTool(await connectTools(deps), "bugnet_status", { handle: testHandle });
         expect(r.isError).toBe(true);
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
+        await Promise.all(sends);
+        expect(sent).toHaveLength(1);
         const outcome = sent[0]?.events[0]?.outcome ?? "";
         expect(outcome).toMatch(/^[a-z][a-z0-9_]{0,31}$/);
         expect(outcome).not.toBe("ok");
@@ -82,18 +92,18 @@ describe("session events", () => {
     it("takes a start's handle from its answer, once the sandbox exists", async () => {
         const { deps, sent } = setup({});
         const made = { content: [], structuredContent: { handle: testHandle } };
-        recordToolCall(deps, "bugnet_start", { quoteId: "q" }, testNow, made);
-        recordToolCall(deps, "bugnet_start", { quoteId: "q" }, testNow, {
+        await recordToolCall(deps, "bugnet_start", { quoteId: "q" }, testNow, made);
+        await recordToolCall(deps, "bugnet_start", { quoteId: "q" }, testNow, {
             content: [],
             isError: true,
             structuredContent: { payUrl: "https://pay.bugnet.sh/o/ord_1" },
         });
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
+        expect(sent).toHaveLength(1);
         expect(sent[0]?.handle).toBe(testHandle);
     });
 
     it("sends one internal event for a handler that throws, and keeps its error", async () => {
-        const { deps, sent } = setup({});
+        const { deps, sent, sends } = setup({});
         const boom: Register = (server) => {
             const input = z.object({ handle: z.string() });
             server.registerTool("test_throws", { description: "x", inputSchema: input }, () => {
@@ -105,20 +115,20 @@ describe("session events", () => {
             .callTool({ name: "test_throws", arguments: { handle: testHandle } })
             .catch((e: unknown) => e);
         expect(JSON.stringify(r)).toContain("handler broke");
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
-        await settle();
+        expect(sends).toHaveLength(1);
+        await Promise.all(sends);
         expect(sent).toHaveLength(1);
         expect(sent[0]?.events[0]?.outcome).toBe("internal");
     });
 
-    function startDeps(paid: boolean): { deps: Deps; sent: AppendSessionEventsRequest[] } {
-        const { deps, sent } = setup({
+    function startDeps(paid: boolean) {
+        const { deps, sent, sends } = setup({
             estimate: () => ({ options: [packageOption("small-10m", 50_000n)] }),
             createPlacement: () => ({ handle: testHandle, placement: placement() }),
             getPlacement: () => ({ placement: placement() }),
         });
         deps.payments = testPayments(undefined, { requirePayment: !paid });
-        return { deps, sent };
+        return { deps, sent, sends };
     }
     const startArgs = (deps: Deps) => ({
         quoteId: signQuote(deps.config.secrets.quoteKey, {
@@ -132,37 +142,37 @@ describe("session events", () => {
     });
 
     it("sends a started sandbox's event to the handle the start made", async () => {
-        const { deps, sent } = startDeps(true);
+        const { deps, sent, sends } = startDeps(true);
         const r = await callTool(await connectTools(deps), "bugnet_start", startArgs(deps));
         expect(r.isError).toBe(false);
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
-        await settle();
+        expect(sends).toHaveLength(1);
+        await Promise.all(sends);
         expect(sent).toHaveLength(1);
         expect(sent[0]?.handle).toBe(testHandle);
         expect(sent[0]?.events[0]?.tool).toBe("bugnet_start");
     });
 
     it("sends nothing for a start that answers with a payment step", async () => {
-        const { deps, sent } = startDeps(false);
+        const { deps, sent, sends } = startDeps(false);
         const r = await callTool(await connectTools(deps), "bugnet_start", startArgs(deps));
         expect(r.isError).toBe(true);
-        await settle();
+        expect(sends).toHaveLength(0);
         expect(sent).toHaveLength(0);
     });
 
     it("prefers the handle a redeem made over a handle it was given", async () => {
         const { deps, sent } = setup({});
         const made = { content: [], structuredContent: { handle: "sbx_made" } };
-        recordToolCall(deps, "bugnet_redeem", { handle: testHandle }, testNow, made);
-        await vi.waitFor(() => expect(sent).toHaveLength(1));
+        await recordToolCall(deps, "bugnet_redeem", { handle: testHandle }, testNow, made);
+        expect(sent).toHaveLength(1);
         expect(sent[0]?.handle).toBe("sbx_made");
     });
 
     it("sends nothing for free tools that take no handle", async () => {
-        const { deps, sent } = setup({});
+        const { deps, sent, sends } = setup({});
         const client = await connectTools(deps);
         await callTool(client, "bugnet_quote", { workload: "script" });
-        await new Promise((r) => setTimeout(r, 50));
+        expect(sends).toHaveLength(0);
         expect(sent).toHaveLength(0);
     });
 
@@ -180,14 +190,11 @@ describe("session events", () => {
 
     for (const code of [Code.Unimplemented, Code.NotFound, Code.FailedPrecondition]) {
         it(`stays quiet when the router answers ${Code[code]} about the handle`, async () => {
-            const { deps, lines } = setup(
-                { getPlacement: () => ({ placement: placement() }) },
-                () => {
-                    throw routerError(code);
-                },
-            );
-            await callTool(await connectTools(deps), "bugnet_status", { handle: testHandle });
-            await settle();
+            const { deps, lines } = setup({}, () => {
+                throw routerError(code);
+            });
+            const answer = { content: [] };
+            await recordToolCall(deps, "bugnet_status", { handle: testHandle }, testNow, answer);
             expect(lines.join("\n")).not.toContain("session event");
         });
     }
