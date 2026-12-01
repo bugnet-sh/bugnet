@@ -316,15 +316,23 @@ task_hours = 4      # most paid time one task may keep a sandbox, default 4, at 
 | ------------ | ------- | ------------------------ | ---------------------------------------------------------------------- |
 | `autopay`    | `false` | `true` only with the key | Pays with no approval prompt and extends sandboxes before the deadline |
 | `task_usd`   | `5`     | above 0, at most 100     | Dollars one sandbox may spend in all, start, time and allowances       |
-| `task_hours` | `4`     | above 0, at most 24      | Paid time one sandbox may have in all, start window and extensions     |
+| `task_hours` | `4`     | 1 min to 24 h            | Paid time one sandbox may have in all, start window and extensions     |
 
 `autopay = true` without `pay_signer = "key"` is an error, and like the other key settings these
 are read only from that file. With autopay on, `max_payment_usd` is `task_usd` (at most 20) unless
-you set it, and `daily_usd` still holds across all bridges. Before each payment the bridge checks
-the task's dollars and paid time, then the per-payment and daily caps, and pays at most the
-amount the order asks. It keeps each task's spend in `~/.config/bugnet/tasks/`, named by a hash of
-the sandbox's handle, so restarting the bridge does not reset a task's budget. Each payment is in
-the daily spend ledger too.
+you set it, and `daily_usd` still holds across all bridges. `task_hours` counts in whole minutes,
+rounded down. Before each payment the bridge checks the task's dollars and paid time, then the
+per-payment and daily caps, and pays at most the amount the order asks. Paid time is the larger of
+what autopay paid and the time the sandbox already has, so a window you paid by hand counts too.
+It keeps each task's spend in `~/.config/bugnet/tasks/`, named by a hash of the sandbox's handle,
+so restarting the bridge does not reset a task's budget. Each payment is in the daily spend ledger
+too.
+
+Autopay pays only for what this bridge started: a start order it opened itself, and the
+extensions and x402 allowances of a sandbox it started with autopay on. A handle or an order the
+agent got from anywhere else goes to its pay link instead, with the line
+`autopay pays only for sandboxes this bridge started`, so a prompt injection cannot hand it
+someone else's order or sandbox.
 
 The bridge drops the approval flag from `bugnet_start`, `bugnet_extend` and
 `bugnet_x402_budget`, so your client treats them as ordinary tools. Claude Code then asks for
@@ -344,23 +352,35 @@ line above, `plugin_bugnet-wallet_sandbox` for the wallet plugin):
 }
 ```
 
-**Adding time by itself.** For every sandbox this bridge started while autopay is on, it looks 3
-minutes before the deadline. It adds one extension, the `-more` package and price that
-`bugnet_status` lists, paid with the key, when all of these hold:
+**Adding time by itself.** For every sandbox this bridge started while autopay is on, it looks 4
+minutes before the deadline, ahead of the gateway's own reminder under 3 minutes. It adds one
+extension, the `-more` package and price that `bugnet_status` lists, paid with the key, when all
+of these hold:
 
 - the sandbox is running, and the agent has not called `bugnet_stop` on it
 - a tool call named the sandbox in the last 20 minutes
-- the task's `task_usd` and `task_hours`, `max_payment_usd` and `daily_usd` allow one more.
+- the task's `task_usd` and `task_hours`, `max_payment_usd` and `daily_usd` allow one more
+- at least 90 seconds are left, and no extension of that sandbox is being paid already.
 
-Then it looks again 3 minutes before the new deadline. The next tool result that names the
-sandbox carries a line such as
-`Autopay extended this sandbox by 10 min for $0.003355 (task: $0.0234 of $5 spent).` It stops for
-good at `bugnet_stop`, at a cap, when the sandbox has reached the longest time it can run, or when
-a payment fails, and says why on that next result and in the log. A sandbox nobody used for 20
-minutes is not extended, so it ends at its deadline unless the agent uses it before then. The
-bridge does not tell whether a command is still running in the sandbox, so a long job counts as
-use only while the agent follows it with `bugnet_job`. After a restart the bridge no longer
-extends the sandboxes it started before.
+Then it looks again 4 minutes before the new deadline. Only one extension of a sandbox is paid at
+a time: the agent's own `bugnet_extend` waits for a look under way, and a look waits for the
+agent's. The next tool result that names the sandbox carries a line such as
+`Autopay extended this sandbox by 10 min for $0.003355 (task: $0.0234 of $5 spent).`
+
+It stops for good, and says why on that next result and in the log, when:
+
+- the agent calls `bugnet_stop` on the sandbox, counted the moment the call is sent
+- a cap is reached: `task_usd`, `task_hours`, `max_payment_usd` or `daily_usd`
+- the sandbox has reached the longest time it can run
+- a payment fails, or its outcome is unclear, or a paid extension is not confirmed
+- the sandbox has ended.
+
+Anything else that charged nothing, such as a slow answer, a price that moved or a ledger it could
+not read once, is tried again every 30 seconds while there is time, and then that deadline passes
+without an extension. A sandbox nobody used for 20 minutes is not extended either, so it ends at
+its deadline unless the agent uses it before then. The bridge does not tell whether a command is
+still running in the sandbox, so a long job counts as use only while the agent follows it with
+`bugnet_job`. After a restart the bridge no longer extends the sandboxes it started before.
 
 **When a cap is reached.** The bridge pays nothing and answers plainly: which cap, what the task
 or the day has spent, when the sandbox ends, and the setting to raise in
@@ -368,8 +388,8 @@ or the day has spent, when the sandbox ends, and the setting to raise in
 the answer gives as `Pay $X USDC here: <link>`, so you may still pay that one order by hand.
 
 **Warning.** Autopay spends with no one watching. An agent misled by a prompt injection, for
-example in a file or web page it reads, could spend up to `task_usd` on each sandbox it starts and
-up to `daily_usd` a day, on sandbox time and on x402 allowances it then sends to sellers. Keep
+example in a file or web page it reads, could start sandboxes and spend up to `task_usd` on each
+one and up to `daily_usd` a day, on sandbox time and on x402 allowances it then sends to sellers. Keep
 `task_usd` and `daily_usd` low and keep only a small balance in the wallet.
 
 ## Secrets from your machine
