@@ -52,7 +52,7 @@ import {
     type PaymentStepContext,
     type RetryWith,
 } from "./orders.ts";
-import { orderKind, payLine, waitWithPrompt } from "./payprompt.ts";
+import { orderExpiry, orderKind, payLine, promptWait, waitWithPrompt } from "./payprompt.ts";
 import { placeReserveMs, startPaid } from "./sandbox.ts";
 
 export const redeemInput = z.object({
@@ -198,7 +198,7 @@ export interface RedeemOptions {
     origin?: OrderTool;
     // The paid tool that makes an order of this kind, for a refusal that asks for a new one
     maker?: OrderTool;
-    // The prompt closed a margin before the order could lapse, so settling there is a payment
+    // False when a settling answer may come from an order past its life rather than a payment
     inLife?: boolean;
 }
 
@@ -243,14 +243,26 @@ export async function redeemWithPrompt(
     tool: OrderTool,
 ): Promise<CallToolResult> {
     const kind = orderKind(order, toolKinds[tool]);
+    const from = {
+        ...(tool !== "bugnet_redeem" ? { origin: tool } : {}),
+        ...(kind ? { maker: makers[kind] } : {}),
+    };
+    const end = orderExpiry(order);
+    if (promptWait(order, toolKinds[tool], deps.config.limits.pay_wait, deps.now()) === 0) {
+        // Too little of the order's life is left for a prompt, so the agent gets the step to show
+        return redeemOrder(deps, server, ctx, args, {
+            wait: false,
+            ...from,
+            inLife: end !== null && deps.now() < end,
+        });
+    }
     await waitWithPrompt(deps, server, ctx, order, args.claim, toolKinds[tool]);
     return redeemOrder(deps, server, ctx, args, {
         wait: false,
         prompt: "shown",
-        ...(tool !== "bugnet_redeem" ? { origin: tool } : {}),
-        ...(kind ? { maker: makers[kind] } : {}),
-        // Only an order this call made has a known age, the claim comes back on a create alone
-        inLife: order.claim !== undefined,
+        ...from,
+        // Without Payments' expiry only a fresh order has a known age, and a replay passes for one
+        inLife: end !== null || order.claim !== undefined,
     });
 }
 
@@ -334,7 +346,7 @@ export async function redeemOrder(
         if (order.status === "refused") {
             const paid = paidOrderRefusal(order, quoteId !== undefined ? "start" : "x402", orderId);
             if (paid) throw paid;
-            if (opts.prompt && !opts.inLife && settling(order)) {
+            if (opts.inLife === false && settling(order)) {
                 throw unsureSettling(order.orderId ?? orderId, again, claim);
             }
             const origin = opts.maker ?? opts.origin;

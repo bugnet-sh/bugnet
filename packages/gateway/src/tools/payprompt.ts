@@ -11,7 +11,7 @@ import { withProgress, type Deps } from "./common.ts";
 export const payLookMs = 3_000;
 // What one look at the order may take, after which the next look tries again
 const lookMs = 10_000;
-// Payments' unpaid_ttl and unpaid_allowance_order_ttl, which its answers do not carry
+// Payments' unpaid_ttl and unpaid_allowance_order_ttl, for answers that name no expiry
 const orderLifeMs = 15 * 60_000;
 const allowanceOrderLifeMs = 5 * 60_000;
 // Over one tool budget, so the looks after the prompt closes still find the order open
@@ -62,6 +62,29 @@ export function orderLife(order: AwaitingPayment, kind: OrderKind | null): numbe
     return plain ? orderLifeMs : allowanceOrderLifeMs;
 }
 
+const isoUtc = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+// When Payments says the order stops being payable, null when it names no readable time
+export function orderExpiry(order: AwaitingPayment): number | null {
+    const at: unknown = order.expiresAt;
+    if (typeof at !== "string" || !isoUtc.test(at)) return null;
+    const ms = Date.parse(at);
+    return Number.isFinite(ms) ? ms : null;
+}
+
+// How long a prompt may stay open, a margin before the order lapses and never past pay_wait
+export function promptWait(
+    order: AwaitingPayment,
+    kind: OrderKind | null,
+    payWaitMs: number,
+    nowMs: number,
+): number {
+    const end = orderExpiry(order);
+    // Without Payments' expiry the order's age is unknown, so only its whole life bounds it
+    const left = end !== null ? end - nowMs : orderLife(order, kind);
+    return Math.max(0, Math.min(payWaitMs, left - expiryMarginMs));
+}
+
 function awaitingPayment(order: OrderResult): boolean {
     return (
         order.status === "payment_required" ||
@@ -105,8 +128,7 @@ export async function waitWithPrompt(
     claim: string,
     kind: OrderKind | null,
 ): Promise<OrderResult> {
-    // The wait ends before the order lapses, which an unknown age can only bound from above
-    const wait = Math.min(deps.config.limits.pay_wait, orderLife(order, kind) - expiryMarginMs);
+    const wait = promptWait(order, kind, deps.config.limits.pay_wait, deps.now());
     extendToolCall(wait + deps.config.limits.tool_budget);
     const id = promptId(order.orderId);
     showPrompt(ctx, order, id, promptMessage(order, kind));
