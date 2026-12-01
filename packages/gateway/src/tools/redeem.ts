@@ -261,6 +261,9 @@ export async function redeemOrder(
         };
         let order = await look();
         if (opts.wait && order.status === "payment_required") {
+            // The prompt is shown again, so the user who missed or closed it gets the link back
+            if (takesUrlPrompts())
+                return await redeemWithPrompt(deps, server, ctx, order, args, null);
             order = await waitForPayment(deps, ctx, order, look, budget, reserve);
         }
         if (order.status === "payment_required") {

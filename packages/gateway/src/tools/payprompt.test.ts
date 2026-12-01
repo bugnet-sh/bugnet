@@ -312,3 +312,71 @@ describe("bugnet_x402_budget in Claude Code", () => {
         expect(r.enables).toEqual([]);
     });
 });
+
+describe("bugnet_redeem in Claude Code", () => {
+    it("shows the prompt again for an order still unpaid and starts the sandbox once paid", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await start(r);
+        const id = orderOf(r);
+        r.onPrompt = pay;
+        const res = await callTool<Record<string, unknown>>(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            quoteId: first.quoteId,
+        });
+        expect(r.asked).toHaveLength(2);
+        expect(r.asked[1]).toEqual({
+            url: `http://127.0.0.1:8787/o/${id}`,
+            message: "Pay $0.05 USDC for your Bugnet sandbox",
+            elicitationId: promptOf(id),
+        });
+        expect(r.asked[1]?.elicitationId).not.toBe(r.asked[0]?.elicitationId);
+        expect(r.closed).toEqual(r.asked.map((a) => a.elicitationId));
+        expect(res.isError).toBe(false);
+        expect(res.structured).toEqual(expect.objectContaining({ handle: testHandle }));
+        expect(ordersOf(r.payments, "start")).toHaveLength(1);
+    });
+
+    it("says the prompt closed unpaid again and gives the pay line", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await start(r);
+        const id = orderOf(r);
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            quoteId: first.quoteId,
+        });
+        expect(r.asked).toHaveLength(2);
+        expect(r.closed).toHaveLength(2);
+        expect(res.isError).toBe(true);
+        expect(res.text).toContain(closedLine(id, "$0.05"));
+    });
+
+    it("finishes a paid order with no prompt", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await start(r);
+        const id = orderOf(r);
+        r.payments.dev.pay(id);
+        const res = await callTool<Record<string, unknown>>(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            quoteId: first.quoteId,
+        });
+        expect(r.asked).toHaveLength(1);
+        expect(res.isError).toBe(false);
+        expect(res.structured).toEqual(expect.objectContaining({ handle: testHandle }));
+    });
+
+    it("gives any other client the payment step, with no prompt", async () => {
+        const r = await run("node", () => {});
+        const first = await start(r);
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: first.structured.orderId,
+            claim: first.structured.claim,
+            quoteId: first.quoteId,
+        });
+        expect(r.asked).toEqual([]);
+        expect(res.isError).toBe(true);
+        expect(res.text).toMatch(/\nOrder \S+ is not paid yet/);
+    });
+});
