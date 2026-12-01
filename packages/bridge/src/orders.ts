@@ -147,7 +147,7 @@ export class PaidOrders {
         return { ...e.step, state: e.state };
     }
 
-    // Marks the order as being paid or watched with one shared promise, and only markTried records a pay run
+    // Marks the order as being paid or watched with one shared promise, markTried records a pay run
     markPaying(orderId: string, flight: Promise<unknown>): void {
         this.sweep();
         const e = this.entries.get(orderId);
