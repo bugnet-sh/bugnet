@@ -180,7 +180,9 @@ describe("bugnet_extend", () => {
         const deps = testDeps({ router: fakeRouter(checked), payments });
         const client = await connectTools(deps);
         const first = await callTool(client, "bugnet_extend", args());
-        expect(first.text).toMatch(/\nPayment required for order ord_x\. /);
+        expect(first.text).toMatch(
+            /\nPay \$0\.04 USDC here: https:\/\/pay\.bugnet\.sh\/o\/ord_x\nWrite /,
+        );
         const again = await callTool(client, "bugnet_extend", { ...args(), orderId: "ord_x" });
         expect(again.isError).toBe(true);
         expect(again.text).toMatch(/\nOrder ord_x is not paid yet/);

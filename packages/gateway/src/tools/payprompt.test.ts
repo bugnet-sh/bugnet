@@ -126,17 +126,22 @@ describe("bugnet_start in Claude Code", () => {
         expect(startOrders(r.payments)).toHaveLength(1);
     });
 
-    it("closes the prompt and names the order when the wait runs out unpaid", async () => {
+    it("closes the prompt and gives the agent the pay line when the wait runs out unpaid", async () => {
         const r = await run(claudeCode, () => {});
         const res = await start(r);
         const id = r.asked[0]?.url.split("/o/")[1] ?? "";
         expect(r.closed).toEqual([promptId(id)]);
         expect(res.isError).toBe(true);
         expect(res.text).toContain(
-            `Order ${id} is not paid yet, and a payment can take a few seconds to confirm. The ` +
-                `user has its pay link from a prompt: http://127.0.0.1:8787/o/${id}. Call ` +
-                `bugnet_redeem with orderId and claim (orderId "${id}", claim "`,
+            `\nPay $0.05 USDC here: http://127.0.0.1:8787/o/${id}\nThe pay prompt closed before ` +
+                `order ${id} was paid. Write the line above, exactly as it is, in your reply to ` +
+                "the user before your next tool call",
         );
+        expect(res.text).toContain(
+            "Then, in the same turn and without waiting for the user, call bugnet_redeem with " +
+                `orderId and claim (orderId "${id}", claim "`,
+        );
+        expect(res.text).not.toMatch(/has its pay link from a prompt/);
         expect(startOrders(r.payments)).toHaveLength(1);
     });
 
@@ -145,6 +150,8 @@ describe("bugnet_start in Claude Code", () => {
         const res = await start(r);
         expect(r.asked).toEqual([]);
         expect(res.isError).toBe(true);
-        expect(res.text).toMatch(/Next: show the user this link to pay/);
+        expect(res.text).toMatch(
+            /\nPay \$0\.05 USDC here: http:\/\/127\.0\.0\.1:8787\/o\/\S+\nWrite /,
+        );
     });
 });
