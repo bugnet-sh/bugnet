@@ -5,7 +5,9 @@ export type NotPaid =
     | { kind: "outcome"; outcome: Exclude<PayOutcome, { kind: "paid" }> }
     // One of the bridge's own checks on the payment step, the link's origin, path and memo aside
     | { kind: "check"; check: string; askedMicros: number; confirmedMicros: number | null }
-    | { kind: "tried" };
+    | { kind: "tried" }
+    // The order's link went to the user before pay ran, so pay never runs on it
+    | { kind: "linked" };
 
 // A refusal travels from Payments through pay, so only a plain code reaches the agent
 function code(reason: string): string {
@@ -65,6 +67,8 @@ export function notPaidLine(why: NotPaid): string {
             ? outcomeCause(why)
             : why.kind === "check"
               ? checkCause(why)
-              : "it already tried this order, and never tries one twice";
+              : why.kind === "tried"
+                ? "it already tried this order, and never tries one twice"
+                : "the order's pay link was already given out, so it is paid only there";
     return `The wallet on this computer did not pay: ${cause}.`;
 }

@@ -75,6 +75,10 @@ describe("why the wallet on this computer did not pay", () => {
             "the order is not for USDC on Solana mainnet.",
         ],
         [{ kind: "tried" }, "it already tried this order, and never tries one twice."],
+        [
+            { kind: "linked" },
+            "the order's pay link was already given out, so it is paid only there.",
+        ],
     ] as const)("words %j", (why, rest) => {
         expect(notPaidLine(why)).toBe(lead + rest);
     });

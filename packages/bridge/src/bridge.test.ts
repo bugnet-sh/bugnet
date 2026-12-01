@@ -1761,6 +1761,42 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(remote.calls).toHaveLength(1);
     });
 
+    it("never runs pay on an order whose link it already gave out", async () => {
+        const dear = {
+            accepts: [
+                {
+                    scheme: "exact",
+                    network: solanaMainnet,
+                    asset: usdcMint,
+                    amount: "60000",
+                    payTo: "P",
+                    extra: { memo: standInOrder },
+                },
+            ],
+        };
+        const remote = fakeRemote(() => stepResult(dear));
+        const payer = payingPayer(testPayments());
+        const pay = devPay(testPayments(), payer, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        // The agent names the order with a price that covers it, as the step's wording allows
+        const named = {
+            ...standInArgs,
+            confirmPriceUsd: "0.06",
+            orderId: standInOrder,
+            claim: standInClaim,
+        };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        expect(payer.calls).toEqual([]);
+        expect(r).toEqual(
+            expect.objectContaining(
+                paymentStepResult({ ...standInStep, amountMicros: 60_000 }, "q", [
+                    notPaidLine({ kind: "linked" }),
+                ]),
+            ),
+        );
+    });
+
     it("sends an order above the confirmed price to its held link, never to pay", async () => {
         const dear = {
             accepts: [
