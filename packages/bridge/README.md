@@ -57,7 +57,7 @@ A paid call waits while you approve the payment and the first start downloads th
 command = "npx"
 args = ["-y", "@bugnet/mcp@0.1.3"]
 startup_timeout_sec = 30
-tool_timeout_sec = 400
+tool_timeout_sec = 660
 ```
 
 **Cursor** (`.cursor/mcp.json`) **and Devin Desktop, formerly Windsurf**

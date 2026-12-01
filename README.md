@@ -200,7 +200,7 @@ Then give it more time in `~/.codex/config.toml`, since a paid call waits while 
 command = "npx"
 args = ["-y", "@bugnet/mcp@0.1.3"]
 startup_timeout_sec = 30
-tool_timeout_sec = 400
+tool_timeout_sec = 660
 ```
 
 To pay by link in your browser instead, add the URL:
