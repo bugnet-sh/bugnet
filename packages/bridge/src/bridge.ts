@@ -719,12 +719,13 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 confirmedMicros: confirmed,
             });
         }
+        // With no wallet nothing tried or held off the order, so the link comes with no reason line
+        if (!pay.payer) return linkPath(paid);
         if (orders.tried(paid.orderId)) {
             return linkPath(paid, { kind: "tried" });
         }
         // The user may already be paying at the link, so the wallet never pays the order too
         if (orders.linkOpened(paid.orderId)) return linkPath(paid, { kind: "linked" });
-        if (!pay.payer) return linkPath(paid);
         const auto = deps.autopay;
         if (auto) {
             const gate = await auto.gate(name as PaidTool, args, result as CallToolResult, paid);

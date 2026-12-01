@@ -1794,6 +1794,18 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(remote.calls).toHaveLength(1);
     });
 
+    it("gives the plain link to a named retry when there is no wallet", async () => {
+        const remote = fakeRemote(() => stepResult());
+        const pay = devPay(testPayments(), null, { status: async () => "unpaid" });
+        const b = await bridge({ remote, era, deps: { pay } });
+        const first = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(first).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        const named = { ...standInArgs, orderId: standInOrder, claim: standInClaim };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        expect(remote.calls).toHaveLength(2);
+    });
+
     it("never runs pay on an order whose link it already gave out", async () => {
         const dear = {
             accepts: [
@@ -2293,6 +2305,30 @@ describe.each(promptClients)("paying through the pay prompt of %s", (_n, client)
                     promptClosedText,
                 ]),
             ),
+        );
+    });
+
+    it("shows the plain prompt to a named retry when there is no wallet", async () => {
+        const remote = fakeRemote(() => stepResult());
+        const pay = devPay(testPayments(), null, {
+            status: async () => "unpaid",
+            sleep: () => new Promise((r) => setTimeout(r, 5)),
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => ({ action: "decline" }),
+            deps: { pay },
+        });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        const named = { ...standInArgs, orderId: standInOrder, claim: standInClaim };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        expect(b.prompts).toEqual([
+            "Pay $0.05 USDC to start your Bugnet sandbox",
+            "Pay $0.05 USDC to start your Bugnet sandbox",
+        ]);
+        expect(r).toEqual(
+            expect.objectContaining(paymentStepResult(standInStep, "q", [promptClosedText])),
         );
     });
 
