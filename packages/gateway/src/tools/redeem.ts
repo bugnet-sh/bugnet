@@ -10,7 +10,7 @@ import type {
     OrderResult,
     PaidAllowanceOrder,
 } from "../payments/port.ts";
-import { takesUrlPrompts, toolCallSignal } from "../request.ts";
+import { takesUrlPrompts, toolCallSignal, withToolCall } from "../request.ts";
 import { GatewayError } from "../router.ts";
 import { QuoteError, verifyQuote, type QuoteClaims } from "../quote.ts";
 import { indexOf } from "../x402/index.ts";
@@ -36,6 +36,7 @@ import {
     failure,
     handleHash,
     handleInput,
+    handleTag,
     ok,
     sandboxFailure,
     withProgress,
@@ -54,9 +55,11 @@ import {
 } from "./orders.ts";
 import {
     holdSettling,
+    lookMs as payLookTimeoutMs,
     orderExpiry,
     orderKind,
     payLine,
+    payLookMs,
     promptWait,
     waitWithPrompt,
     watchOrder,
@@ -206,7 +209,7 @@ export interface RedeemOptions {
     origin?: OrderTool;
     // The paid tool that makes an order of this kind, for a refusal that asks for a new one
     maker?: OrderTool;
-    // Payments' expiry after a prompt or watch, null when it named none, absent on a plain redeem
+    // Payments' expiry after a prompt, watch or hold, null when unknown, absent on a plain redeem
     expiry?: number | null;
 }
 
@@ -262,13 +265,77 @@ export async function redeemWithPrompt(
         await watchOrder(deps, ctx, order, args.claim, end);
         return redeemOrder(deps, server, ctx, args, { wait: false, ...from, expiry: end });
     }
+    const until = deps.now() + wait;
     await waitWithPrompt(deps, server, ctx, order, args.claim, toolKinds[tool]);
-    return redeemOrder(deps, server, ctx, args, {
-        wait: false,
-        prompt: "shown",
-        ...from,
-        expiry: end,
-    });
+    const later: RedeemOptions = { wait: false, ...from, expiry: end };
+    if (toolCallSignal()?.aborted && watchedAfterAbort.has(tool)) {
+        // The agent never got this order's claim, so a payment that lands is applied without it
+        watchAborted(deps, server, ctx, args, until, later);
+        return paymentRequiredResult(order, {
+            tool: "bugnet_redeem",
+            sentOrderId: args.orderId,
+            sentClaim: args.claim,
+            withHandle: true,
+            prompt: "shown",
+            origin: tool,
+        });
+    }
+    return redeemOrder(deps, server, ctx, args, { ...later, prompt: "shown" });
+}
+
+// A start nobody knows of only wastes money, so only paid additions to a sandbox are watched
+const watchedAfterAbort: ReadonlySet<OrderTool> = new Set(["bugnet_extend", "bugnet_x402_budget"]);
+
+// Orders a watcher follows after their prompt's call went away, so each has one
+const abortedOrders = new Set<string>();
+
+// Looks at the order until the prompt would have closed and applies it once paid, logging no claim
+function watchAborted(
+    deps: Deps,
+    server: McpServer,
+    ctx: ServerContext,
+    args: RedeemArgs,
+    until: number,
+    later: RedeemOptions,
+): void {
+    const id = args.orderId;
+    if (abortedOrders.has(id)) return;
+    abortedOrders.add(id);
+    const pause =
+        deps.sleep ??
+        ((ms: number, signal: AbortSignal | undefined) =>
+            sleep(ms, undefined, signal ? { signal } : {}));
+    const follow = async (): Promise<string> => {
+        for (;;) {
+            let current: OrderResult | null = null;
+            try {
+                current = await deps.payments.order(
+                    { orderId: id, claim: args.claim },
+                    AbortSignal.timeout(payLookTimeoutMs),
+                );
+            } catch {
+                // Payments answering slowly is no answer, so the next look tries again
+            }
+            if (current?.status === "paid") {
+                const done = await redeemOrder(deps, server, ctx, args, later);
+                return done.isError ? "not_applied" : "applied";
+            }
+            if (current !== null && !awaitingPayment(current)) return "refused";
+            if (deps.now() >= until) return "unpaid";
+            await pause(payLookMs, undefined);
+        }
+    };
+    // A fresh call scope, since the aborted one would cancel every router and Payments call
+    void withToolCall(new AbortController().signal, follow)
+        .catch(() => "failed")
+        .then((outcome) => {
+            abortedOrders.delete(id);
+            deps.log.info("aborted pay prompt watched", {
+                orderId: id,
+                ...(args.handle !== undefined ? { handle: handleTag(args.handle) } : {}),
+                outcome,
+            });
+        });
 }
 
 // Finishes an order by its claim, for bugnet_redeem and for a paid tool that showed a pay prompt
