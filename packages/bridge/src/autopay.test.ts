@@ -2073,6 +2073,38 @@ describe("the bridge under autopay", () => {
         expect(text(r).split("\n")[0]).toContain("the order expires too soon to wait for Touch ID");
     });
 
+    it("finds its own paying start order again after waiting, past a foreign one held since", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        const gate = latch();
+        s.payer.open = gate.promise;
+        const reached = new Promise<void>((resolve) => {
+            s.payer.reached = resolve;
+        });
+        // The first call's own redeem is lost, so its paid order stays held for the retry
+        s.remote.startRedeemThrows = 1;
+        const first = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await reached;
+        s.remote.orders.set("ord_theirs", { paid: false, applied: false, kind: "start" });
+        s.clock.jump(1_000);
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { ...args, orderId: "ord_theirs", claim },
+        });
+        // This retry waits on the running pay, then reads the hold again
+        const retry = b.client.callTool({ name: "bugnet_start", arguments: args });
+        await settle();
+        s.payer.reached = undefined;
+        gate.open();
+        await first;
+        const r = await retry;
+        expect(r.isError).toBeFalsy();
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_start1"]);
+        const starts = s.remote.calls.filter((c) => c.name === "bugnet_start");
+        expect(starts.at(-1)!.args.orderId).toBe("ord_start1");
+    });
+
     it("pays a start order it opened itself when the agent names it again", async () => {
         const s = build();
         const b = await bridgeWith(s);
