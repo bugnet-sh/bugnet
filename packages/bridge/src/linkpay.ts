@@ -18,6 +18,8 @@ export const firstWaitMs = 20_000;
 export const linkTtlMs = 600_000;
 // The prompt request outlives the watch on the order, which ends it
 export const promptTimeoutMs = pollForMs + 60_000;
+// A prompt still unanswered this long may sit in a window the user is not watching
+export const promptOpenMs = 15_000;
 
 export const promptClosedText = "The pay prompt closed without a payment.";
 export const promptTimeoutText =

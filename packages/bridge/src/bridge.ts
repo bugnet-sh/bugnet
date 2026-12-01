@@ -16,6 +16,7 @@ import {
     type InputRequiredResult,
     type ServerContext,
 } from "@modelcontextprotocol/server";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import type { PinnedKey } from "@bugnet/seal";
 import pkg from "../package.json" with { type: "json" };
 import { withNotes, type Autopay } from "./autopay.ts";
@@ -29,6 +30,7 @@ import {
     promptClosedText,
     promptId,
     promptMessage,
+    promptOpenMs,
     promptTimeoutMs,
     promptTimeoutText,
     redeemLaterResult,
@@ -440,6 +442,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             const closed = new AbortController();
             let answer = "accept";
             let accepted = false;
+            // Stops the wait for the browser fallback once the client answered the prompt
+            const answered = new AbortController();
             // Closes the waiting dialog a client shows after the user accepted the prompt
             const complete = () =>
                 ctx.mcpReq
@@ -466,11 +470,22 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     () => "failed",
                 )
                 .then((a) => {
+                    answered.abort();
                     if (a === "accept") accepted = true;
                     if (a === "accept" || done.signal.aborted) return;
                     answer = a;
                     closed.abort();
                 });
+            // The browser opens only for a prompt still unanswered, since an accepted one opens it
+            if (deps.openPayPage) {
+                const pause =
+                    pay.sleep ??
+                    ((ms: number, s: AbortSignal) => sleepFor(ms, undefined, { signal: s }));
+                pause(promptOpenMs, AbortSignal.any([done.signal, answered.signal])).then(
+                    () => openPage(pay, paid),
+                    () => {},
+                );
+            }
             let outcome: LinkOutcome | undefined;
             try {
                 outcome = await watch(

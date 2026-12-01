@@ -33,6 +33,7 @@ import {
     lostLinkText,
     paymentStepResult,
     pollForMs,
+    promptClosedText,
     promptTimeoutText,
     redeemLaterResult,
 } from "./linkpay.ts";
@@ -2333,47 +2334,121 @@ describe.each(["legacy", "modern"] as const)("opening the pay page, %s client", 
     });
 });
 
+// A clock that moves only when a test moves it, waking each sleeper in time order on the way
+function manualClock() {
+    let t = testNow;
+    const timers: { at: number; wake: () => void }[] = [];
+    const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
+        new Promise((resolve, reject) => {
+            if (signal.aborted) return reject(signal.reason);
+            const timer = { at: t + ms, wake: resolve };
+            timers.push(timer);
+            signal.addEventListener(
+                "abort",
+                () => {
+                    const i = timers.indexOf(timer);
+                    if (i >= 0) timers.splice(i, 1);
+                    reject(signal.reason);
+                },
+                { once: true },
+            );
+        });
+    const settle = () => new Promise((r) => setTimeout(r, 10));
+    const advanceTo = async (ms: number) => {
+        const to = testNow + ms;
+        for (;;) {
+            await settle();
+            timers.sort((a, b) => a.at - b.at);
+            const next = timers[0];
+            if (!next || next.at > to) break;
+            timers.shift();
+            t = next.at;
+            next.wake();
+        }
+        t = to;
+        await settle();
+    };
+    return { now: () => t, sleep, advanceTo };
+}
+
 describe.each(promptClients)("opening the pay page for %s", (_n, client) => {
-    it("leaves the link to the client's prompt, which opens it", async () => {
-        const opened: string[] = [];
+    const setup = async (elicitUrl: NonNullable<BridgeSetup["elicitUrl"]>) => {
+        const clock = manualClock();
+        const opened: { url: string; at: number }[] = [];
+        let paid = false;
         const b = await bridge({
             remote: fakeRemote(handled),
             ...client,
-            elicitUrl: () => ({ action: "accept" }),
+            elicitUrl,
             deps: {
-                pay: devPay(testPayments(), null, { status: async () => "paid" }),
-                openPayPage: (url) => opened.push(url),
+                now: clock.now,
+                pay: devPay(testPayments(), null, {
+                    status: async () => (paid ? "paid" : "unpaid"),
+                    sleep: clock.sleep,
+                }),
+                openPayPage: (url) => opened.push({ url, at: clock.now() - testNow }),
             },
         });
-        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
-        expect(b.urls).toEqual([standInStep.payUrl]);
+        const call = b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        await vi.waitFor(() => expect(b.urls).toEqual([standInStep.payUrl]));
+        const pay = async () => {
+            paid = true;
+            await clock.advanceTo(60_000);
+            return call;
+        };
+        return { clock, opened, call, pay };
+    };
+
+    it("opens it once when the prompt is still unanswered 15 s after it was shown", async () => {
+        const { clock, opened, pay } = await setup(
+            (_url, _message, signal) =>
+                new Promise((resolve) =>
+                    signal.addEventListener("abort", () => resolve({ action: "cancel" })),
+                ),
+        );
+        await clock.advanceTo(14_999);
+        expect(opened).toEqual([]);
+        await clock.advanceTo(15_000);
+        expect(opened).toEqual([{ url: standInStep.payUrl, at: 15_000 }]);
+        await clock.advanceTo(45_000);
+        expect(opened).toHaveLength(1);
+        const r = await pay();
+        expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
+    });
+
+    it("leaves the link to the client once the user accepted the prompt", async () => {
+        let accept = () => {};
+        const { clock, opened, pay } = await setup(
+            () =>
+                new Promise((resolve) => {
+                    accept = () => resolve({ action: "accept" });
+                }),
+        );
+        await clock.advanceTo(5_000);
+        accept();
+        await clock.advanceTo(30_000);
+        expect(opened).toEqual([]);
+        const r = await pay();
+        expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
         expect(opened).toEqual([]);
     });
 
-    it("opens it when the client cannot show the prompt, but not when the user closed it", async () => {
-        for (const [answer, want] of [
-            ["throw", [standInStep.payUrl]],
-            ["decline", []],
-        ] as const) {
-            const opened: string[] = [];
-            const b = await bridge({
-                remote: fakeRemote(handled),
-                ...client,
-                elicitUrl: () => {
-                    if (answer === "throw") throw new Error("no dialogs here");
-                    return { action: answer };
-                },
-                deps: {
-                    pay: devPay(testPayments(), null, {
-                        status: async () => "unpaid",
-                        sleep: () => new Promise((r) => setTimeout(r, 5)),
-                    }),
-                    openPayPage: (url) => opened.push(url),
-                },
-            });
-            await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
-            expect(opened, answer).toEqual(want);
-        }
+    it("never opens it after the user closed the prompt", async () => {
+        const { clock, opened, call } = await setup(() => ({ action: "decline" }));
+        await clock.advanceTo(30_000);
+        const r = await call;
+        expect(r).toEqual(
+            expect.objectContaining(paymentStepResult(standInStep, "q", [promptClosedText])),
+        );
+        expect(opened).toEqual([]);
+    });
+
+    it("opens it at once when the client cannot show the prompt", async () => {
+        const { opened, call } = await setup(() => {
+            throw new Error("no dialogs here");
+        });
+        await call;
+        expect(opened).toEqual([{ url: standInStep.payUrl, at: 0 }]);
     });
 });
 
