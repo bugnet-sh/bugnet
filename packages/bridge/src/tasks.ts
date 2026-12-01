@@ -218,8 +218,7 @@ export class TaskLedger {
         await settleFile(join(this.dir, held.task), orderId, body);
     }
 
-    // An unreadable entry counts as present, so a payment is never recorded twice
-    // Unreadable is its own answer, since a read that failed once says nothing of the entry
+    // Whether the task holds the order, or unreadable when its entry could not be read
     async has(task: string, orderId: string): Promise<boolean | "unreadable"> {
         checkTask(task);
         checkOrder(orderId);
