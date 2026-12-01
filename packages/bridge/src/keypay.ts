@@ -307,7 +307,8 @@ export class KeyPayer implements OrderPayer {
         if (first.status === 200) return { kind: "paid" };
         // Settling: the bridge rereads the order's status and redeems once it is paid
         if (first.status === 202) return { kind: "unknown" };
-        if (first.status === 429 || first.status >= 500) return unavailable("busy");
+        // Nothing is signed yet, unlike a busy submit, which may have moved money
+        if (first.status === 429 || first.status >= 500) return unavailable("unreachable");
         if (first.status !== 402) return { kind: "declined", reason: await reasonOf(first) };
         const challenge = decodeChallenge(first.headers.get("PAYMENT-REQUIRED"));
         if (challenge === null) return declined("challenge");

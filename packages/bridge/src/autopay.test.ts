@@ -692,6 +692,7 @@ describe("auto-extend", () => {
 
     it.each([
         ["key_fetch", { kind: "unavailable", reason: "key_fetch" }],
+        ["key_unreachable", { kind: "unavailable", reason: "key_unreachable" }],
         ["payment_invalid", { kind: "declined", reason: "payment_invalid" }],
     ] as const)(
         "tries again after a %s refusal that moved nothing, and the agent's extension is autopaid",
@@ -2044,6 +2045,18 @@ describe("the bridge under autopay", () => {
             "Bugnet's order asks $0.05 USDC, more than the confirmed $0.04.",
             `Pay $0.05 USDC here: ${testPayOrigin}/o/ord_start1`,
         ]);
+    });
+
+    it("frees the agent's task claim when the order page was unreachable before signing", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        s.payer.outcome = { kind: "unavailable", reason: "key_unreachable" };
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(text(r)).toContain("the wallet key could not pay it (key_unreachable)");
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
     });
 
     it("checks the daily cap before the key signs", async () => {
