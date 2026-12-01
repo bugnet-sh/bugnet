@@ -106,6 +106,17 @@ describe("config", () => {
         );
         expect(parseSettings(example, "example.toml").payments).toEqual(parseSettings("").payments);
     });
+
+    it("keeps payment windows off until set, and lists the switch in config/example.toml", () => {
+        expect(parseSettings("").payments.windows).toBe(false);
+        expect(parseSettings("[payments]\nwindows = true").payments.windows).toBe(true);
+        expect(() => parseSettings('[payments]\nwindows = "yes"')).toThrow(/payments\.windows/);
+        const example = readFileSync(
+            new URL("../../../config/example.toml", import.meta.url),
+            "utf8",
+        );
+        expect(example).toMatch(/^\[payments\][^[]*^windows = false\s/m);
+    });
 });
 
 const sixteen = [

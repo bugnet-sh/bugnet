@@ -49,6 +49,8 @@ const settingsSchema = z
                 url: z.string().default(""),
                 order_token_ttl: duration.prefault("10m"),
                 dev_require_payment: z.boolean().default(false),
+                // One payment buys an estimated window, on only once Payments signs its minutes
+                windows: z.boolean().default(false),
             })
             .strict()
             .prefault({}),
