@@ -3241,7 +3241,25 @@ describe("settling past an order's deadline", () => {
         const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
         const text = (again.content as { text: string }[]).map((c) => c.text).join("\n");
         expect(remote.calls).toHaveLength(2);
-        expect(text).toBe((settlingRefusal.content[0] as { text: string }).text);
+        // The bridge sent the claim itself, so the agent gets it without being told it paid
+        expect(text).toBe(
+            (settlingRefusal.content[0] as { text: string }).text +
+                ` Call bugnet_start again with orderId and claim (orderId "${standInOrder}", ` +
+                `claim "${standInClaim}", quoteId "q") once it confirms. Bugnet says if it ` +
+                "expired unpaid.",
+        );
         expect(text).not.toContain("is paid");
+        expect(again.structuredContent).toEqual(
+            expect.objectContaining({ refusal: "settling", orderId: standInOrder }),
+        );
+    });
+
+    it("adds nothing to a settling refusal for an order the agent named with its claim", async () => {
+        const remote = gateway();
+        const b = await bridge({ remote, deps: { pay: devPay(testPayments(), null) } });
+        const named = { ...args, orderId: standInOrder, claim: standInClaim };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        const text = (r.content as { text: string }[]).map((c) => c.text).join("\n");
+        expect(text).toBe((settlingRefusal.content[0] as { text: string }).text);
     });
 });

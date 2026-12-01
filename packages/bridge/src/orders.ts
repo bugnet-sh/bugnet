@@ -405,7 +405,11 @@ export function withAfterPayment(
     step: PaymentStep,
     spent = false,
 ): CallToolResult {
-    const line = spent ? spentOrderText(step) : afterPaymentText(step);
+    return withLine(result, spent ? spentOrderText(step) : afterPaymentText(step));
+}
+
+// Adds a line after the result's last text and its message
+export function withLine(result: CallToolResult, line: string): CallToolResult {
     const content = [...result.content];
     const at = content.map((c) => c.type).lastIndexOf("text");
     const last = content[at];

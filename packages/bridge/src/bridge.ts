@@ -33,6 +33,7 @@ import {
     promptOpenMs,
     promptTimeoutMs,
     promptTimeoutText,
+    redeemArgs,
     redeemLaterResult,
     showLinkResult,
     firstWaitMs,
@@ -52,6 +53,7 @@ import {
     unpaidText,
     afterPaymentText,
     withAfterPayment,
+    withLine,
     PaidOrders,
     lateSettling,
     type OrderRead,
@@ -263,6 +265,8 @@ function settle(
     result: RemoteResult,
     step: PaymentStep,
     signal: AbortSignal,
+    // The bridge sent the order and claim itself, so the agent may never have seen the claim
+    sent?: { quoteId: string | undefined },
 ): RemoteResult {
     if (unseen(result, signal)) return result;
     const r = result as CallToolResult;
@@ -276,7 +280,14 @@ function settle(
         return withAfterPayment(r, step, true);
     }
     // Settling may be an unpaid order just past its deadline, so it is never called paid
-    if (refusal === "settling") return result;
+    if (refusal === "settling") {
+        if (!sent) return result;
+        return withLine(
+            r,
+            ` Call ${step.tool} again with orderId and claim${redeemArgs(step, sent.quoteId)} ` +
+                "once it confirms. Bugnet says if it expired unpaid.",
+        );
+    }
     return withAfterPayment(r, step);
 }
 
@@ -431,7 +442,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     "Bugnet's gateway did not answer, a retry may work." + afterPaymentText(paid),
                 );
             }
-            return settle(orders, again, paid, ctx.mcpReq.signal);
+            return settle(orders, again, paid, ctx.mcpReq.signal, { quoteId: quoteIdOf(args) });
         };
         // Polls the order's page, keeping its hold in step with what the page says
         const watch = (
@@ -741,7 +752,10 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const settling: PaymentStep | undefined = held ?? mine;
         // The one place an order becomes this bridge's own, the gateway having opened it for us
         if (fresh && held === undefined) markOwnFrom(result);
-        if (!step) return settling ? settle(orders, result, settling, ctx.mcpReq.signal) : result;
+        const sent = held === undefined ? undefined : { quoteId: quoteIdOf(args) };
+        if (!step) {
+            return settling ? settle(orders, result, settling, ctx.mcpReq.signal, sent) : result;
+        }
         const paid: PaymentStep = step;
         const confirmed = priceMicros(args.confirmPriceUsd);
         const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };

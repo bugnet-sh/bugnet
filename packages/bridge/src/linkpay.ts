@@ -139,7 +139,7 @@ export function promptMessage(step: PaymentStep, why?: string): string {
 }
 
 // The arguments bugnet_redeem takes for the order, as the agent must pass them
-function redeemArgs(step: PaymentStep, quoteId: string | undefined): string {
+export function redeemArgs(step: PaymentStep, quoteId: string | undefined): string {
     const id = step.orderId;
     return quoteId
         ? ` (orderId "${id}", claim "${step.claim}", quoteId "${quoteId}")`
