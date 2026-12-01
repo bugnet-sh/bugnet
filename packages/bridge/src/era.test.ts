@@ -82,7 +82,8 @@ describe("the 2025 protocol for Claude Code", () => {
         await peer.start();
         await peer.send(probe("claude-code"));
         await peer.send(probe("cursor"));
-        await new Promise((r) => setTimeout(r, 10));
+        // Both transports deliver in promise jobs, which have all run by the next turn
+        await new Promise((r) => setImmediate(r));
         expect(answers).toEqual([
             {
                 jsonrpc: "2.0",

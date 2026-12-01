@@ -316,15 +316,20 @@ describe("PayCli", () => {
             },
             timeoutMs === undefined ? undefined : { timeoutMs },
         );
-        const starts = await readFile(`${record}.starts`, "utf8").then(
-            (t) => t.split("\n").filter(Boolean).length,
-            () => 0,
-        );
+        const count = (name: string) =>
+            readFile(`${record}.${name}`, "utf8").then(
+                (t) => t.split("\n").filter(Boolean).length,
+                () => 0,
+            );
+        const starts = await count("starts");
+        // Tool lists pay answered, which a slow start-up step delays past the time left
+        const lists = await count("lists");
         return {
             outcome,
             lines,
             notes,
             starts,
+            lists,
             record: await readFile(record, "utf8").then(JSON.parse, () => null),
         };
     };
@@ -461,10 +466,10 @@ describe("PayCli", () => {
     ])(
         "bounds pay's start-up by the time left while %s",
         async (_n, slow) => {
-            const begun = Date.now();
             const r = await run({ [slow]: "6000" }, {}, 1_000);
             expect(r.outcome).toEqual({ kind: "unavailable", reason: "start" });
-            expect(Date.now() - begun).toBeLessThan(4_000);
+            // Waiting out the 6 s step would have let pay answer its tool list
+            expect(r.lists).toBe(0);
         },
         30_000,
     );
