@@ -790,6 +790,38 @@ describe("auto-extend", () => {
         expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toBeUndefined();
     });
 
+    it.each([
+        [
+            "asks more than status's price",
+            { amount: 4_000_000 },
+            {},
+            "the order asks $4.00 USDC, more than the confirmed $0.003355",
+        ],
+        [
+            "pays a wallet the settings do not pin",
+            {},
+            { payTo: ["Pinned"], allowancePayTo: [] },
+            "the order pays a wallet that ~/.config/bugnet/mcp.toml does not pin",
+        ],
+        [
+            "is on another network",
+            { network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1" },
+            {},
+            "the order is not for USDC on Solana mainnet",
+        ],
+    ] as const)("pays nothing for an extension order that %s", async (_n, offer, pins, cause) => {
+        const s = await started();
+        s.remote.offer = offer;
+        if ("payTo" in pins) s.pay.pins = pins;
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.payer.calls).toEqual([]);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            `Autopay stopped extending this sandbox. The wallet on this computer did not ` +
+                `pay: ${cause}. It ends at ${iso(testNow + 10 * minute)}.`,
+        ]);
+    });
+
     it("stops when the sandbox is no longer running", async () => {
         const s = await started();
         s.box.state = "ended";
@@ -824,7 +856,7 @@ describe("auto-extend", () => {
         expect(s.clock.pending()).toEqual([30_000]);
         await s.clock.advance(30_000, s.autopay);
         expect(s.payer.calls).toEqual([]);
-        // 3.5 min are left, still room for this try, which lands
+        // The second failure, at 6:30, left 3.5 min, room for this try at 7:00, which lands
         await s.clock.advance(30_000, s.autopay);
         expect(s.payer.calls).toHaveLength(1);
         const t = await started();
@@ -950,19 +982,20 @@ const text = (r: unknown) =>
 describe("the bridge under autopay", () => {
     it("drops the approval prompt from the three paid tools, and only under autopay", async () => {
         const gw = await fakeGateway(grantRouter, {
-            config: testConfig('listen_addr = "127.0.0.1:0"'),
+            config: testConfig('listen_addr = "127.0.0.1:0"\n[x402]\nenabled = true'),
         });
         open.push(gw.close);
         const direct = new Client({ name: "direct", version: "0" });
         await direct.connect(new StreamableHTTPClientTransport(new URL(gw.url)));
         open.push(() => direct.close());
         const theirs = (await direct.listTools()).tools;
-        const flagged = theirs.filter(
-            (t) => t._meta?.["anthropic/requiresUserInteraction"] === true,
-        );
-        expect(flagged.map((t) => t.name).sort()).toEqual(
-            expect.arrayContaining(["bugnet_extend", "bugnet_start"]),
-        );
+        const paid = ["bugnet_extend", "bugnet_start", "bugnet_x402_budget"];
+        const flagged = (tools: typeof theirs) =>
+            tools
+                .filter((t) => t._meta?.["anthropic/requiresUserInteraction"] === true)
+                .map((t) => t.name)
+                .sort();
+        expect(flagged(theirs)).toEqual(expect.arrayContaining(paid));
         const list = async (autopay: boolean) => {
             const s = build();
             const b = await connectBridge({
@@ -976,10 +1009,12 @@ describe("the bridge under autopay", () => {
         const expected = theirs.filter((t) => t.name !== "bugnet_secret_put_grant");
         expect(JSON.stringify(plain.slice(0, -1))).toBe(JSON.stringify(expected));
         const auto = await list(true);
-        for (const name of ["bugnet_start", "bugnet_extend", "bugnet_x402_budget"]) {
+        // Exactly the three paid tools lose the flag
+        expect(flagged(plain).filter((n) => !flagged(auto).includes(n))).toEqual(paid);
+        for (const name of paid) {
             const tool = auto.find((t) => t.name === name);
-            if (!tool) continue;
-            expect(tool._meta?.["anthropic/requiresUserInteraction"], name).toBeUndefined();
+            expect(tool, name).toBeDefined();
+            expect(tool!._meta?.["anthropic/requiresUserInteraction"], name).toBeUndefined();
         }
         // Every other tool, and every other field, is as the gateway lists it
         const strip = (tools: typeof theirs) =>
