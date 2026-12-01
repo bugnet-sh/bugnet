@@ -88,7 +88,7 @@ it("keys a start by the window it buys, as the gateway rounds it", () => {
     expect(start(21)).toBe(start(30));
     expect(start(20)).not.toBe(start(30));
     expect(start(60)).toBe("start\0small-10m\x0060");
-    // An id's number is no window: dev-edge-64m names its 64 MiB edge transfers, and buys 10 min
+    // An id's number is no window, dev-edge-64m names its 64 MiB edge transfers and buys 10 min
     expect(start(undefined, "dev-edge-64m")).toBe("start\0dev-edge-64m");
     expect(start(10, "dev-edge-64m")).toBe("start\0dev-edge-64m");
     expect(start(30, "dev-edge-64m")).toBe("start\0dev-edge-64m\x0030");

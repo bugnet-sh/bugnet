@@ -269,7 +269,7 @@ export class Autopay {
     private readonly notes = new Map<string, string[]>();
     private readonly capped = new Map<string, readonly string[]>();
     private readonly running = new Set<Promise<void>>();
-    // Sandboxes this bridge started under autopay, and start orders it opened itself
+    // Sandboxes this bridge started under autopay, whose extensions and allowances it may pay
     private readonly owned = new Set<string>();
     // Sandboxes whose start could not join their task, which autopay never pays for again
     private readonly untiedHandles = new Set<string>();

@@ -1160,7 +1160,7 @@ describe("auto-extend", () => {
         expect(s.clock.pending()).toEqual([30_000]);
         await s.clock.advance(30_000, s.autopay);
         expect(s.payer.calls).toEqual([]);
-        // The second failure, at 6:30, left 3.5 min, room for this try at 7:00, which lands
+        // The second failure left 3.5 min, room for one more try 30 s later, which lands
         await s.clock.advance(30_000, s.autopay);
         expect(s.payer.calls).toHaveLength(1);
         const t = await started();
@@ -1520,7 +1520,6 @@ describe("the bridge under autopay", () => {
         });
         await reached;
         await s.clock.advance(checkAt, s.autopay);
-        // Status, then no order, since the agent is paying for one
         // The agent's order and its paid-time read, and nothing from the check
         expect(names(s)).toEqual(["bugnet_extend", "bugnet_status"]);
         expect(s.clock.pending()).toEqual([30_000]);
