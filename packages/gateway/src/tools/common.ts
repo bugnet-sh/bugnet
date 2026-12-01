@@ -291,6 +291,7 @@ export async function withProgress<T>(
     let tick = 0;
     const note = () => {
         tick += 1;
+        // eslint-disable-next-line test-honesty/no-empty-catch -- a progress note is best effort
         ctx.mcpReq
             .notify({
                 method: "notifications/progress",

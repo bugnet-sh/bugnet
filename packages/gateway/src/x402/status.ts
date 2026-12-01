@@ -42,6 +42,7 @@ export function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<
     return new Promise<T>((resolve, reject) => {
         if (signal.aborted) {
             reject(signal.reason);
+            // eslint-disable-next-line test-honesty/no-empty-catch -- the abort reached the caller
             work.catch(() => {});
             return;
         }
