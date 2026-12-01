@@ -253,7 +253,8 @@ also stored under the window the payment step names. `pay_command = ""` turns pa
 
 Every payment step the wallet on this computer does not pay goes to `linkPath` in `src/bridge.ts`:
 pay absent or off, Touch ID cancelled or unanswered, any pay, key signer or Payments refusal, a
-`price`, `pay_to` or `network` check, or an order pay already tried. A step whose link fails the
+`price`, `pay_to` or `network` check, an order pay already tried, or an order that expires too
+soon to wait for Touch ID. A step whose link fails the
 `origin`, `path` or `memo` check is returned unchanged and never held. When the wallet tried, the
 result leads with one line from `src/notpaid.ts` saying why, then `Pay $X USDC here: <link>`
 (`src/linkpay.ts`). The order stays held on its link until it expires, so the next call for the
@@ -291,8 +292,8 @@ the user side.
 
 `autopay = true` (`src/autopay.ts`) lets the key pay with no approval click. The bridge drops
 `anthropic/requiresUserInteraction` from the three paid tools in the list it serves, and pays only
-for start orders it opened itself and for sandboxes it started, as `PaidOrders.isOwn` records them
-in `src/orders.ts`. Each sandbox's spend and paid minutes, payments made by hand included, sit in
+for start orders it opened itself (`PaidOrders.isOwn` in `src/orders.ts`) and sandboxes it started
+(`Autopay.owned` in `src/autopay.ts`). Each sandbox's spend and paid minutes, payments made by hand included, sit in
 a task ledger under `~/.config/bugnet/tasks/` (`src/tasks.ts`), named by a hash of the handle.
 Four minutes before a watched sandbox's deadline the bridge calls `bugnet_status` and, when the
 sandbox runs, was used and fits the caps, pays and redeems its `-more` extension with

@@ -156,12 +156,14 @@ same sandbox, instead of paying again.
 
 ### When pay does not pay
 
-pay does not pay when you cancel Touch ID or leave it unanswered for 5 minutes, when the wallet
-holds too little USDC (`payment_invalid`), when pay cannot start or Payments refuses the payment,
-or when the bridge's own checks stop it: a price above the one you approved, a payment to a wallet
-`~/.config/bugnet/mcp.toml` does not pin, or anything but USDC on Solana mainnet. Then, and always
-without `pay` or with `pay_command = ""`, you pay the order at its pay link in your browser, with
-any Solana wallet holding USDC.
+pay does not pay when you cancel Touch ID or leave it unanswered for 5 minutes (3 for an x402
+allowance order, so its link still has 2 minutes before it expires), when the wallet holds too
+little USDC (`payment_invalid`), when pay cannot start or Payments refuses the payment, when the
+bridge's own checks stop it: a price above the one you approved, a payment to a wallet
+`~/.config/bugnet/mcp.toml` does not pin, or anything but USDC on Solana mainnet, or when the
+order expires too soon to wait for Touch ID. Then, and always without `pay` or with
+`pay_command = ""`, you pay the order at its pay link in your browser, with any Solana wallet
+holding USDC.
 
 - **Claude Code**, and any client on the 2025-11-25 protocol that takes URL prompts, shows the link
   as its own prompt in the same call. Accept it and pay in the browser. Once the payment lands the
