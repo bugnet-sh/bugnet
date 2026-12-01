@@ -661,6 +661,7 @@ export const registerX402Tools: Register = (server, deps) => {
                     feeDue,
                     withHandle: args.handle !== undefined,
                     terms,
+                    windows: deps.config.payments.windows,
                 });
                 deps.log.info("x402 find", {
                     handle: args.handle ? handleTag(args.handle) : undefined,

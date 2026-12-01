@@ -210,10 +210,32 @@ function sshLine(alias: string | undefined): string {
     );
 }
 
-const minutesWords =
-    "Paid minutes for this start, your estimate of the whole task, rounded up to the package's " +
-    "minutes. One payment buys them all, and confirmPriceUsd is then the window's price. " +
-    "Stopping early refunds nothing, so pass your best estimate, not a padded one";
+const windowPrice = "or the window's price when you pass minutes";
+
+function minutesWords(x402: boolean): string {
+    return (
+        "Paid minutes for this start, your estimate of the work up to the longest window, " +
+        "rounded up to the package's minutes. One payment buys them all, and confirmPriceUsd is " +
+        `then the window's price${x402 ? ", plus the allowance and fee with x402" : ""}. ` +
+        "Stopping early refunds nothing, so pass your best estimate, not a padded one"
+    );
+}
+
+// Each text that names the package's price names the window's too, only while windows are on
+function startDescription(x402: boolean, windows: boolean): string {
+    return (
+        "Starts a cloud sandbox from a quote and charges the package price" +
+        (windows ? `, ${windowPrice},` : "") +
+        " in USDC. Only call it after the user agreed to the price. Returns the sandbox handle, " +
+        "the only key to the sandbox, or a payment step to complete first. When the " +
+        "quote named a GitHub repo, the result says where the repo is or how to get it." +
+        (x402
+            ? " With x402, the price the user approves includes the allowance and a " +
+              "one-time $0.003 fee, and services listed there are enabled as soon as " +
+              "the sandbox is ready."
+            : "")
+    );
+}
 
 // With [x402] off the field is still taken, and refused, but the model reads nothing about it
 function startInput(x402: boolean, windows: boolean) {
@@ -238,14 +260,14 @@ function startInput(x402: boolean, windows: boolean) {
                 .max(20)
                 .describe(
                     windows
-                        ? "The package price you told the user as quoted, or the window's price " +
-                              "with minutes, shown in the approval prompt"
+                        ? `The package price you told the user as quoted, ${windowPrice}, shown ` +
+                              "in the approval prompt"
                         : "The package price you told the user as quoted, shown in the approval " +
                               "prompt",
                 ),
             // With windows off a longer ask is refused, so the model reads nothing about it
             minutes: windows
-                ? z.number().int().min(1).max(1440).optional().describe(minutesWords)
+                ? z.number().int().min(1).max(1440).optional().describe(minutesWords(x402))
                 : z.number().int().min(1).max(1440).optional(),
             orderId: z
                 .string()
@@ -261,7 +283,10 @@ function startInput(x402: boolean, windows: boolean) {
                 .describe("x402 PaymentPayload for this order if your wallet tool produced one"),
             x402: x402
                 ? field.describe(
-                      "Only when a missing key is already known and the user agreed to the allowance, each service and the total. confirmPriceUsd then includes the package, the allowance and a one-time $0.003 fee",
+                      "Only when a missing key is already known and the user agreed to the " +
+                          "allowance, each service and the total. confirmPriceUsd then includes " +
+                          (windows ? `the package price, ${windowPrice},` : "the package,") +
+                          " the allowance and a one-time $0.003 fee",
                   )
                 : field,
         })
@@ -792,16 +817,7 @@ export const registerSandboxTools: Register = (server, deps) => {
         "bugnet_start",
         {
             title: "Start a paid Bugnet sandbox",
-            description:
-                "Starts a cloud sandbox from a quote and charges the package price in USDC. " +
-                "Only call it after the user agreed to the price. Returns the sandbox handle, " +
-                "the only key to the sandbox, or a payment step to complete first. When the " +
-                "quote named a GitHub repo, the result says where the repo is or how to get it." +
-                (deps.config.x402.enabled
-                    ? " With x402, the price the user approves includes the allowance and a " +
-                      "one-time $0.003 fee, and services listed there are enabled as soon as " +
-                      "the sandbox is ready."
-                    : ""),
+            description: startDescription(deps.config.x402.enabled, deps.config.payments.windows),
             inputSchema: startInput(deps.config.x402.enabled, deps.config.payments.windows),
             annotations: {
                 readOnlyHint: false,

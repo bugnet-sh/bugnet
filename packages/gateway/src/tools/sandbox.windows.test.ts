@@ -449,19 +449,57 @@ describe("bugnet_start with payment windows", () => {
         ]);
     });
 
-    it("asks for the whole task's estimate and names the window's price", async () => {
+    it("asks for the estimate up to the longest window and names the window's price", async () => {
         const { client } = await setup();
         const props = await startProps(client);
         expect(props.minutes).toEqual(expect.objectContaining({ type: "integer", maximum: 1440 }));
         expect(props.minutes?.description).toBe(
-            "Paid minutes for this start, your estimate of the whole task, rounded up to the " +
-                "package's minutes. One payment buys them all, and confirmPriceUsd is then the " +
-                "window's price. Stopping early refunds nothing, so pass your best estimate, not " +
-                "a padded one",
+            "Paid minutes for this start, your estimate of the work up to the longest window, " +
+                "rounded up to the package's minutes. One payment buys them all, and " +
+                "confirmPriceUsd is then the window's price. Stopping early refunds nothing, so " +
+                "pass your best estimate, not a padded one",
         );
         expect(props.confirmPriceUsd?.description).toBe(
-            "The package price you told the user as quoted, or the window's price with " +
-                "minutes, shown in the approval prompt",
+            "The package price you told the user as quoted, or the window's price when you " +
+                "pass minutes, shown in the approval prompt",
+        );
+        const { tools } = await client.listTools();
+        expect(tools.find((t) => t.name === "bugnet_start")?.description).toMatch(
+            /^Starts a cloud sandbox from a quote and charges the package price, or the window's price when you pass minutes, in USDC\. /,
+        );
+    });
+
+    it("prices the window in the x402 texts while windows are on", async () => {
+        const { client } = await setup({ x402: true });
+        const props = (await startProps(client)) as Record<
+            string,
+            { description?: string; properties?: Record<string, { description?: string }> }
+        >;
+        expect(props.x402?.description).toBe(
+            "Only when a missing key is already known and the user agreed to the allowance, each " +
+                "service and the total. confirmPriceUsd then includes the package price, or the " +
+                "window's price when you pass minutes, the allowance and a one-time $0.003 fee",
+        );
+        expect(props.minutes?.description).toBe(
+            "Paid minutes for this start, your estimate of the work up to the longest window, " +
+                "rounded up to the package's minutes. One payment buys them all, and " +
+                "confirmPriceUsd is then the window's price, plus the allowance and fee with " +
+                "x402. Stopping early refunds nothing, so pass your best estimate, not a padded one",
+        );
+    });
+
+    it("keeps the x402 texts and the start description while windows are off", async () => {
+        const off = await setup({ x402: true, toml: "" });
+        const { tools } = await off.client.listTools();
+        const start = tools.find((t) => t.name === "bugnet_start");
+        expect(start?.description).toMatch(
+            /^Starts a cloud sandbox from a quote and charges the package price in USDC\. /,
+        );
+        const props = start?.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.x402?.description).toBe(
+            "Only when a missing key is already known and the user agreed to the allowance, each " +
+                "service and the total. confirmPriceUsd then includes the package, the allowance " +
+                "and a one-time $0.003 fee",
         );
     });
 });

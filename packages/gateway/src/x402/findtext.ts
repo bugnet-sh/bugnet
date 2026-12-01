@@ -123,6 +123,8 @@ export function askLine(input: {
     feeDue: boolean | null;
     withHandle: boolean;
     terms: X402Terms;
+    // [payments] windows, so the price before start names the window's too
+    windows?: boolean;
 }): string {
     const t = input.terms;
     const fee = !input.withHandle || input.feeDue === true;
@@ -136,7 +138,12 @@ export function askLine(input: {
             `Unspent money of ${usd(t.refundMinMicros)} or more comes back when the sandbox ends."`,
     ];
     if (!input.withHandle && t.startWithX402) {
-        parts.push("If the sandbox is not started yet, add the package price to that total.");
+        parts.push(
+            input.windows
+                ? "If the sandbox is not started yet, add the package price, or the window's " +
+                      "price when you pass minutes, to that total."
+                : "If the sandbox is not started yet, add the package price to that total.",
+        );
     }
     parts.push(
         t.startWithX402
@@ -235,8 +242,9 @@ export function findText(input: {
     feeDue: boolean | null;
     withHandle: boolean;
     terms: X402Terms;
+    windows?: boolean;
 }): { text: string; summary: string; structured: FindResult } {
-    const { outcome, query, feeDue, withHandle, terms } = input;
+    const { outcome, query, feeDue, withHandle, terms, windows } = input;
     const dropped: Dropped = { ...outcome.dropped };
     let items: FindResultItem[] = [];
     for (const f of outcome.results) {
@@ -268,6 +276,7 @@ export function findText(input: {
             feeDue,
             withHandle,
             terms,
+            windows: windows === true,
         });
         const header =
             `${ranked.length} pay-per-call APIs for "${api}" that code in the sandbox can pay ` +

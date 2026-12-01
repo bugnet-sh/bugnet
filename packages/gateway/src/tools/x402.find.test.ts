@@ -303,6 +303,40 @@ describe("bugnet_x402_find", () => {
         expect(seen).toEqual([]);
     });
 
+    it("adds the window's price before start while windows are on, and only then", () => {
+        const base = {
+            keyName: "OPENAI_API_KEY",
+            host: "agent402.tools",
+            priceUsd: "$0.002",
+            feeDue: null,
+            withHandle: false,
+            terms: testTerms(),
+        };
+        expect(askLine(base)).toContain(
+            "If the sandbox is not started yet, add the package price to that total.",
+        );
+        expect(askLine({ ...base, windows: false })).toBe(askLine(base));
+        expect(askLine({ ...base, windows: true })).toContain(
+            "If the sandbox is not started yet, add the package price, or the window's price " +
+                "when you pass minutes, to that total.",
+        );
+    });
+
+    it("says it in the find result once windows are on", async () => {
+        const { client } = await setup({
+            routes: agentRoutes,
+            index: agentIndex,
+            toml: "[payments]\nwindows = true",
+        });
+        const r = await callTool<FindResult & { message: string }>(client, "bugnet_x402_find", {
+            api: "chat completions",
+            keyName: "OPENAI_API_KEY",
+        });
+        expect(r.structured.message).toContain(
+            "add the package price, or the window's price when you pass minutes, to that total.",
+        );
+    });
+
     it("quotes the total with the fee while it is due and without it after", async () => {
         for (const feeDue of [true, false]) {
             const checked: unknown[] = [];
