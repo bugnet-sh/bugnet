@@ -77,7 +77,7 @@ it("keys a start by the window it buys, as the gateway rounds it", () => {
             packageId,
             ...(minutes === undefined ? {} : { minutes }),
         });
-    // Absent, or anything up to the package's own minutes, buys the package's own 10
+    // Absent, or anything up to 10, buys the package's own window
     expect(start()).toBe("start\0small-10m");
     for (const own of [10, 5, 1, 0, -3]) expect(start(own), String(own)).toBe(start());
     // Other numbers round up to whole 10-minute blocks
@@ -86,9 +86,12 @@ it("keys a start by the window it buys, as the gateway rounds it", () => {
     expect(start(21)).toBe(start(30));
     expect(start(20)).not.toBe(start(30));
     expect(start(60)).toBe("start\0small-10m\x0060");
-    // A package's own minutes come from its id
-    expect(start(30, "gpu-a100-30m")).toBe("start\0gpu-a100-30m");
-    expect(start(31, "gpu-a100-30m")).toBe("start\0gpu-a100-30m\x0060");
+    // An id's number is no window: dev-edge-64m names its 64 MiB edge transfers, and buys 10 min
+    expect(start(undefined, "dev-edge-64m")).toBe("start\0dev-edge-64m");
+    expect(start(10, "dev-edge-64m")).toBe("start\0dev-edge-64m");
+    expect(start(30, "dev-edge-64m")).toBe("start\0dev-edge-64m\x0030");
+    expect(start(64, "dev-edge-64m")).toBe("start\0dev-edge-64m\x0070");
+    expect(start(128, "dev-edge-64m")).toBe("start\0dev-edge-64m\x00130");
     // A value that is not a number keeps a key of its own
     const odd = [start("60"), start(null), start(Number.NaN), start({ m: 60 })];
     expect(new Set([...odd, start(), start(60)]).size).toBe(odd.length + 2);
@@ -338,4 +341,18 @@ it("appends the paid order's line to an error result's text and message", () => 
     expect(spent.content).toEqual([
         { type: "text", text: `payment refused: order_expired.${spentOrderText(step)}` },
     ]);
+});
+
+it("finds a hold under each of its keys, and only those", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m\x0020", step, "start\0small-10m\x0030");
+    orders.holdLink(orderId);
+    expect(orders.heldFor("start\0small-10m\x0020")?.orderId).toBe(orderId);
+    expect(orders.heldFor("start\0small-10m\x0030")?.orderId).toBe(orderId);
+    expect(orders.heldFor("start\0small-10m")).toBeUndefined();
+    expect(orders.held(orderId, "start\0small-10m\x0030")?.orderId).toBe(orderId);
+    expect(orders.held(orderId, "start\0small-10m")).toBeUndefined();
+    // A later sight with one key keeps no stale second key
+    orders.see("start\0small-10m\x0020", step);
+    expect(orders.heldFor("start\0small-10m\x0030")).toBeUndefined();
 });

@@ -12,21 +12,17 @@ export type UnpaidOutcome = "timeout" | "expired" | "closed" | "unknown_order";
 
 const states: readonly string[] = ["unpaid", "settling", "paid", "expired", "refunded", "review"];
 
-// A package's own minutes, read from its id such as small-10m, or 10 when it names none
-function ownMinutes(packageId: string): number {
-    const n = Number(/-(\d{1,4})m(?:-more)?$/.exec(packageId)?.[1] ?? 10);
-    return n > 0 ? n : 10;
-}
+// Windows are whole 10-minute blocks, and a package id's own number may name something else
+const windowBlock = 10;
 
-// The paid window is part of a start's terms, keyed as the gateway rounds it to whole packages
-function windowPart(packageId: string, minutes: unknown): string {
+// The paid window is part of a start's terms, the package's own when minutes is absent or up to 10
+function windowPart(minutes: unknown): string {
     if (minutes === undefined) return "";
     // A value that is not a number buys nothing the bridge can name, so it keeps a key of its own
     if (typeof minutes !== "number" || !Number.isFinite(minutes)) {
         return `\0raw ${typeof minutes === "number" ? String(minutes) : JSON.stringify(minutes)}`;
     }
-    const own = ownMinutes(packageId);
-    return minutes <= own ? "" : `\0${Math.ceil(minutes / own) * own}`;
+    return minutes <= windowBlock ? "" : `\0${Math.ceil(minutes / windowBlock) * windowBlock}`;
 }
 
 export function orderKey(tool: string, args: Record<string, unknown>): string | null {
@@ -39,7 +35,7 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
             : null;
     }
     if (typeof packageId !== "string") return null;
-    if (tool === "bugnet_start") return `start\0${packageId}${windowPart(packageId, args.minutes)}`;
+    if (tool === "bugnet_start") return `start\0${packageId}${windowPart(args.minutes)}`;
     if (tool === "bugnet_extend" && typeof handle === "string") {
         return `extend\0${handle}\0${packageId}`;
     }
@@ -47,7 +43,8 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
 }
 
 interface Entry {
-    key: string | null;
+    // A start is held under the key its own arguments give and the window the gateway names
+    keys: readonly string[];
     step: PaymentStep;
     state: "seen" | "paying" | "paid" | "unknown";
     tried: boolean;
@@ -74,11 +71,11 @@ export class PaidOrders {
         }
     }
 
-    see(key: string | null, step: PaymentStep): void {
+    see(key: string | null, step: PaymentStep, alias: string | null = null): void {
         this.sweep();
         const e = this.entries.get(step.orderId);
         this.entries.set(step.orderId, {
-            key,
+            keys: [key, alias].filter((k): k is string => k !== null),
             step,
             state: e?.state ?? "seen",
             tried: e?.tried ?? false,
@@ -107,7 +104,7 @@ export class PaidOrders {
         this.sweep();
         let best: Entry | undefined;
         for (const e of this.entries.values()) {
-            if (e.key !== key || e.state === "seen") continue;
+            if (!e.keys.includes(key) || e.state === "seen") continue;
             if (!best || e.at >= best.at) best = e;
         }
         return best && { ...best.step, state: best.state as "paying" | "paid" | "unknown" };
@@ -120,7 +117,7 @@ export class PaidOrders {
     ): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
         this.sweep();
         const e = this.entries.get(orderId);
-        if (!e || e.key !== key || e.state === "seen") return undefined;
+        if (!e || !e.keys.includes(key) || e.state === "seen") return undefined;
         return { ...e.step, state: e.state };
     }
 

@@ -1687,8 +1687,8 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
         expect(two.structuredContent).toEqual(one.structuredContent);
     });
 
-    it("holds an order by the window the gateway says it buys", async () => {
-        // The gateway's own word on the window wins over the bridge's rounding of the argument
+    it("holds an order under its own window and the gateway's, so either retry finds it", async () => {
+        // The gateway's word on the window may differ from the bridge's rounding of the argument
         const remote = fakeRemote((p) =>
             (p.arguments as { claim?: string }).claim === undefined
                 ? stepResult({ minutes: 30 })
@@ -1704,11 +1704,14 @@ describe.each(["legacy", "modern"] as const)("paying by link, %s client", (era) 
             arguments: { ...standInArgs, minutes: 15 },
         });
         expect(pay.orders.heldFor(`${key}\x0030`)).toMatchObject({ orderId: standInOrder });
-        expect(pay.orders.heldFor(`${key}\x0020`)).toBeUndefined();
-        await b.client.callTool({
-            name: "bugnet_start",
-            arguments: { ...standInArgs, minutes: 30 },
-        });
+        expect(pay.orders.heldFor(`${key}\x0020`)).toMatchObject({ orderId: standInOrder });
+        expect(pay.orders.heldFor(key)).toBeUndefined();
+        for (const minutes of [30, 15, 20]) {
+            await b.client.callTool({
+                name: "bugnet_start",
+                arguments: { ...standInArgs, minutes },
+            });
+        }
         expect(remote.calls).toHaveLength(1);
     });
 

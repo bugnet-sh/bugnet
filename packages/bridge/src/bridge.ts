@@ -704,13 +704,13 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (why !== null) deps.log.warn("pay link refused", { orderId: paid.orderId, why });
         // Never kept, so a link that may not be the order's own page never replaces a held one
         if (why !== null && linkChecks.has(why)) return result;
-        // The window the gateway says the order buys, when it says one, keys the order's hold
+        // The window the gateway says the order buys keys the hold too, so either retry finds it
         const echoed = (result.structuredContent as { minutes?: unknown } | undefined)?.minutes;
-        const heldKey =
+        const echoKey =
             name === "bugnet_start" && key !== null && typeof echoed === "number"
                 ? orderKey(name, { ...args, minutes: echoed })
-                : key;
-        orders.see(heldKey, paid);
+                : null;
+        orders.see(key, paid, echoKey !== key ? echoKey : null);
         if (why !== null) {
             return linkPath(paid, {
                 kind: "check",
