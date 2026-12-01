@@ -480,6 +480,31 @@ describe("auto-extend", () => {
         expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
     });
 
+    it.each([
+        ["answers stopping", "stopping"],
+        ["fails near the deadline", "fail"],
+    ] as const)("adds one note only when a stop lands while status %s", async (_n, how) => {
+        const s = await started();
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            if (params.name === "bugnet_status") {
+                s.autopay.stopping(handle);
+                if (how === "fail") {
+                    s.clock.jump(3 * minute);
+                    throw new Error("connect ECONNREFUSED 127.0.0.1:443");
+                }
+                s.box.state = "stopping";
+            }
+            return inner(params, opts);
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: bugnet_stop was called.",
+        ]);
+        expect(s.lines.filter((l) => l.includes('"msg":"autopay')).length).toBe(1);
+        expect(s.clock.pending()).toEqual([]);
+    });
+
     it("frees the task's hold and pays nothing when bugnet_stop lands while the order is held", async () => {
         const s = await started();
         let reads = 0;

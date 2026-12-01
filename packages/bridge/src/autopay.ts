@@ -619,6 +619,8 @@ export class Autopay {
     }
 
     private stop(handle: string, t: Tracked, why: Stop): void {
+        // A check that outlived the stop has nothing more to say
+        if (t.stopped) return;
         t.stopped = true;
         this.clearTimer(t);
         const log = { handle: handleTag(handle), reason: why.code };
@@ -688,6 +690,7 @@ export class Autopay {
 
     // Leaves this deadline as it is, and a later deadline or a use starts auto-extend again
     private park(handle: string, t: Tracked, park: Park): void {
+        if (t.stopped) return;
         t.parked = park.why;
         this.clearTimer(t);
         this.deps.log.info("autopay did not extend", {
@@ -721,6 +724,7 @@ export class Autopay {
 
     // A one-off failure that charged nothing is tried again while there is time, then parks
     private retry(handle: string, t: Tracked, park: Park): void {
+        if (t.stopped) return;
         if (t.deadline !== null && t.deadline - this.deps.now() > retryMs + movedMs) {
             this.deps.log.info("autopay retries", { handle: handleTag(handle), reason: park.why });
             this.schedule(handle, t, this.deps.now() + retryMs);
