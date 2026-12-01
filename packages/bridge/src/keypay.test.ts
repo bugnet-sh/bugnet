@@ -72,6 +72,9 @@ const settings: SignerSettings = {
     allowancePayTo: [allowanceWallet],
     keyOrigin: origin,
     walletEnv: null,
+    autopay: false,
+    taskMicros: 5_000_000,
+    taskMinutes: 240,
 };
 
 interface Sent {

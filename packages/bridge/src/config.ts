@@ -97,6 +97,9 @@ const signerKeys = [
     "key_pays_allowances",
     "allowance_pay_to",
     "wallet_env",
+    "autopay",
+    "task_usd",
+    "task_hours",
 ];
 
 function withoutSignerKeys(doc: Record<string, unknown>): Record<string, unknown> {
@@ -110,6 +113,7 @@ export function parseSettings(text: string, source = "settings"): Settings {
 // Compiled in: the settings file can only lower them
 export const paymentCeilingUsd = 20;
 export const dailyCeilingUsd = 100;
+export const taskHoursCeiling = 24;
 
 const pinned = z
     .array(z.string().refine((s): boolean => isAddress(s), "a Solana address"))
@@ -119,7 +123,8 @@ const pinned = z
 const signerSchema = z
     .object({
         pay_signer: z.enum(["key", "pay"]).default("pay"),
-        max_payment_usd: z.number().positive().max(paymentCeilingUsd).default(1),
+        // Left unset, it is 1, or task_usd under autopay
+        max_payment_usd: z.number().positive().max(paymentCeilingUsd).optional(),
         daily_usd: z.number().positive().max(dailyCeilingUsd).default(5),
         pay_to: pinned,
         fee_payer: pinned,
@@ -133,14 +138,25 @@ const signerSchema = z
             .string()
             .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "a variable name such as BUGNET_WALLET_KEY")
             .optional(),
+        // Pays starts, extensions and allowances with no approval prompt, within the task caps
+        autopay: z.boolean().default(false),
+        task_usd: z.number().positive().max(dailyCeilingUsd).default(5),
+        task_hours: z.number().positive().max(taskHoursCeiling).default(4),
     })
     .refine((s) => !s.pay_to.some((a) => s.allowance_pay_to.includes(a)), {
         path: ["allowance_pay_to"],
         message: "must not repeat a pay_to wallet",
     })
+    .refine((s) => !s.autopay || s.pay_signer === "key", {
+        path: ["autopay"],
+        message: 'autopay pays with the key signer, set pay_signer = "key" and wallet_env',
+    })
     .transform((s) => ({
         paySigner: s.pay_signer,
-        maxPaymentMicros: Math.round(s.max_payment_usd * 1_000_000),
+        maxPaymentMicros: Math.round(
+            (s.max_payment_usd ?? (s.autopay ? Math.min(s.task_usd, paymentCeilingUsd) : 1)) *
+                1_000_000,
+        ),
         dailyMicros: Math.round(s.daily_usd * 1_000_000),
         payTo: s.pay_to,
         feePayer: s.fee_payer,
@@ -148,6 +164,9 @@ const signerSchema = z
         allowancePayTo: s.allowance_pay_to,
         keyOrigin: s.pay_origin,
         walletEnv: s.wallet_env ?? null,
+        autopay: s.autopay,
+        taskMicros: Math.round(s.task_usd * 1_000_000),
+        taskMinutes: Math.round(s.task_hours * 60),
     }));
 
 export type SignerSettings = z.infer<typeof signerSchema>;

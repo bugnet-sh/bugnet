@@ -80,6 +80,9 @@ const settings: SignerSettings = {
     allowancePayTo: [],
     keyOrigin: origin,
     walletEnv: name,
+    autopay: false,
+    taskMicros: 5_000_000,
+    taskMinutes: 240,
 };
 
 const step: PaymentStep = {
