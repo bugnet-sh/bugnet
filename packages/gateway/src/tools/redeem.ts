@@ -33,6 +33,7 @@ import {
 import { readTerms } from "../x402/terms.ts";
 import {
     Budget,
+    failedKinds,
     failure,
     handleHash,
     handleInput,
@@ -54,6 +55,8 @@ import {
     type RetryWith,
 } from "./orders.ts";
 import {
+    decideMs,
+    expiryMarginMs,
     holdSettling,
     lookMs as payLookTimeoutMs,
     orderExpiry,
@@ -269,7 +272,7 @@ export async function redeemWithPrompt(
     await waitWithPrompt(deps, server, ctx, order, args.claim, toolKinds[tool]);
     const later: RedeemOptions = { wait: false, ...from, expiry: end };
     if (toolCallSignal()?.aborted && watchedAfterAbort.has(tool)) {
-        // The agent never got this order's claim, so a payment that lands is applied without it
+        // The agent never got this order's claim, so the gateway applies a payment that lands
         watchAborted(deps, server, ctx, args, until, later);
         return paymentRequiredResult(order, {
             tool: "bugnet_redeem",
@@ -286,8 +289,18 @@ export async function redeemWithPrompt(
 // A start nobody knows of only wastes money, so only paid additions to a sandbox are watched
 const watchedAfterAbort: ReadonlySet<OrderTool> = new Set(["bugnet_extend", "bugnet_x402_budget"]);
 
-// Orders a watcher follows after their prompt's call went away, so each has one
-const abortedOrders = new Set<string>();
+// Orders a watcher follows after their prompt's call went away, with the latest prompt's close
+const abortedOrders = new Map<string, { until: number }>();
+
+// How a watcher's apply of a paid order ended, for one look in the logs
+function applyOutcome(done: CallToolResult): "applied" | "refused_refunded" | "retry" | "stop" {
+    if (!done.isError) return "applied";
+    const kind = failedKinds.get(done);
+    // A lost or slow answer, or services not enabled yet, clears on a retry by the same token
+    if (kind === "unavailable" || kind === "timeout") return "retry";
+    const refusal = (done.structuredContent as { refusal?: unknown } | undefined)?.refusal;
+    return refusal !== undefined ? "refused_refunded" : "stop";
+}
 
 // Looks at the order until the prompt would have closed and applies it once paid, logging no claim
 function watchAborted(
@@ -299,13 +312,23 @@ function watchAborted(
     later: RedeemOptions,
 ): void {
     const id = args.orderId;
-    if (abortedOrders.has(id)) return;
-    abortedOrders.add(id);
+    const running = abortedOrders.get(id);
+    if (running) {
+        running.until = Math.max(running.until, until);
+        return;
+    }
+    const watch = { until };
+    abortedOrders.set(id, watch);
     const pause =
         deps.sleep ??
         ((ms: number, signal: AbortSignal | undefined) =>
             sleep(ms, undefined, signal ? { signal } : {}));
+    const end = typeof later.expiry === "number" ? later.expiry : null;
+    // As the call itself, a payment still confirming is followed until Payments decides it
+    const settleBound = () =>
+        end !== null ? end + decideMs : watch.until + expiryMarginMs + decideMs;
     const follow = async (): Promise<string> => {
+        let settling = false;
         for (;;) {
             let current: OrderResult | null = null;
             try {
@@ -316,16 +339,26 @@ function watchAborted(
             } catch {
                 // Payments answering slowly is no answer, so the next look tries again
             }
-            if (current?.status === "paid") {
-                const done = await redeemOrder(deps, server, ctx, args, later);
-                return done.isError ? "not_applied" : "applied";
-            }
+            if (current?.status === "paid") return applyPaid();
             if (current !== null && !awaitingPayment(current)) return "refused";
-            if (deps.now() >= until) return "unpaid";
+            if (current !== null) settling = current.status === "refused";
+            if (deps.now() >= (settling ? settleBound() : watch.until)) {
+                return settling ? "settling" : "unpaid";
+            }
             await pause(payLookMs, undefined);
         }
     };
-    // A fresh call scope, since the aborted one would cancel every router and Payments call
+    // The order is redeemed from here, so a retry within the token's life applies it at most once
+    const applyPaid = async (): Promise<string> => {
+        const stop = Math.min(watch.until, deps.now() + deps.config.payments.order_token_ttl);
+        for (;;) {
+            const outcome = applyOutcome(await redeemOrder(deps, server, ctx, args, later));
+            if (outcome === "applied" || outcome === "refused_refunded") return outcome;
+            if (outcome === "stop" || deps.now() >= stop) return "not_confirmed";
+            await pause(payLookMs, undefined);
+        }
+    };
+    // A fresh call scope, since router calls and the extension's check stop on the aborted signal
     void withToolCall(new AbortController().signal, follow)
         .catch(() => "failed")
         .then((outcome) => {

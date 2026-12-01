@@ -18,6 +18,7 @@ import {
     packageOption,
     placement,
     recordingLog,
+    routerError,
     sellerFetch,
     testChatLine,
     testChatUrl,
@@ -35,7 +36,9 @@ import {
 import { serviceId, type X402Method } from "../x402/lines.ts";
 import type { AwaitingPayment, OrderRequest, OrderResult, RefusedOrder } from "../payments/port.ts";
 import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
-import { withToolCall } from "../request.ts";
+import { Code, ConnectError } from "@connectrpc/connect";
+import { toolCallSignal, withToolCall } from "../request.ts";
+import type { Deps } from "./common.ts";
 import { handleHash } from "./common.ts";
 import { redeemWithPrompt } from "./redeem.ts";
 import {
@@ -79,6 +82,9 @@ interface Run {
     expiry: boolean;
     // False answers as Payments f88af40, whose refusals name no order kind
     kinds: boolean;
+    deps: Deps;
+    // Every log line the gateway wrote
+    lines: string[];
 }
 
 const servers: Server[] = [];
@@ -95,6 +101,7 @@ async function run(
     toml = "",
 ): Promise<Run> {
     const clock = { now: testNow };
+    const rec = recordingLog();
     const hooks: { answer?: Run["answer"]; expiry: boolean; kinds: boolean } = {
         expiry: true,
         kinds: true,
@@ -141,6 +148,8 @@ async function run(
             },
             checkX402: () => ({}),
             enableX402: (req) => {
+                // As the router client's interceptor cancels every call of an aborted tool call
+                if (toolCallSignal()?.aborted) throw new ConnectError("aborted", Code.Canceled);
                 enables.push(req);
                 return {
                     services: req.add.map((s) =>
@@ -153,6 +162,7 @@ async function run(
             },
         }),
         payments,
+        log: rec.log,
         now: () => clock.now,
         // Each look moves the clock on, so the wait for a payment that never lands ends
         sleep: async (ms) => {
@@ -182,6 +192,8 @@ async function run(
     const r: Run = {
         client,
         payments,
+        deps,
+        lines: rec.lines,
         asked: [],
         closed: [],
         extends: extended,
@@ -997,18 +1009,35 @@ describe("a pay prompt whose call is aborted", () => {
         start: { kind: "start", packageId: "small-10m", amountMicros: 50_000, description: "d" },
     } as const;
 
+    interface Setup {
+        payAt?: number;
+        // Payments answers settling to claim looks from the first time until the second
+        settle?: [number, number];
+        // How many applies the router answers Unavailable to, after a whole tool budget
+        failApplies?: number;
+        // The router refuses the extension for good
+        refuseApplies?: boolean;
+    }
+
     // A gateway whose order looks can abort the running call and pay the order at given times
-    function setup(o: { payAt?: number } = {}) {
+    function setup(o: Setup = {}) {
         const clock = { now: testNow };
         const rec = recordingLog();
         const extended: ExtendPlacementRequest[] = [];
+        const applies = { tried: 0 };
+        const hooks: { onLook?: () => void } = {};
         let abort: AbortController | null = null;
         let looks = 0;
         const payments: TestPayments = testPayments(
             async (req) => {
                 looks += 1;
+                hooks.onLook?.();
                 // The third look of a prompt is where the client goes away
                 if (abort !== null && looks === 3) abort.abort();
+                const [from, to] = o.settle ?? [Infinity, Infinity];
+                if (req.claim !== undefined && clock.now >= from && clock.now < to) {
+                    return { status: "refused", orderId: req.orderId, reason: "settling" };
+                }
                 if (o.payAt !== undefined && clock.now >= o.payAt && req.orderId) {
                     payments.dev.pay(req.orderId);
                 }
@@ -1026,6 +1055,13 @@ describe("a pay prompt whose call is aborted", () => {
             },
             router: fakeRouter({
                 extendPlacement: (req) => {
+                    applies.tried += 1;
+                    if (o.refuseApplies) throw routerError(Code.FailedPrecondition);
+                    if (applies.tried <= (o.failApplies ?? 0)) {
+                        // A blip as long as a whole call, so the extension's own retries give up
+                        clock.now += 44_000;
+                        throw routerError(Code.Unavailable);
+                    }
                     extended.push(req);
                     return {
                         placement: placement(PlacementState.READY, {
@@ -1052,7 +1088,9 @@ describe("a pay prompt whose call is aborted", () => {
             (await payments.dev.order(terms[kind])) as AwaitingPayment;
         const watched = (id: string) =>
             rec.lines.filter((l) => l.includes("aborted pay prompt") && l.includes(id));
-        return { clock, rec, extended, payments, prompt, order, watched };
+        const outcome = (id: string) =>
+            (JSON.parse(watched(id)[0] as string) as { outcome: string }).outcome;
+        return { clock, rec, extended, applies, hooks, payments, prompt, order, watched, outcome };
     }
 
     it("applies an extension paid after the call went away", async () => {
@@ -1088,6 +1126,110 @@ describe("a pay prompt whose call is aborted", () => {
         await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
         await new Promise((r) => setImmediate(r));
         expect(t.watched(step.orderId)).toHaveLength(1);
+    });
+
+    const close = testNow + 5 * 60_000;
+
+    it("follows a payment still confirming past the prompt's close and applies it once", async () => {
+        const t = setup({ settle: [close - 4_000, close + 15_000], payAt: close + 15_000 });
+        const step = await t.order("extend");
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        expect(t.outcome(step.orderId)).toBe("applied");
+        expect(t.extended).toHaveLength(1);
+    });
+
+    it("logs settling when Payments is still deciding at the order's expiry and its window", async () => {
+        const t = setup({ settle: [close - 4_000, Infinity] });
+        const step = await t.order("extend");
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        expect(t.outcome(step.orderId)).toBe("settling");
+        expect(t.extended).toEqual([]);
+        // The extension order lives 15 minutes, and Payments decides within decideMs of that
+        const bound = testNow + 15 * 60_000 + decideMs;
+        expect(t.clock.now).toBeGreaterThanOrEqual(bound);
+        expect(t.clock.now).toBeLessThanOrEqual(bound + payLookMs);
+    });
+
+    it("retries an apply the router could not confirm, and applies the extension once", async () => {
+        const t = setup({ payAt: testNow + 60_000, failApplies: 1 });
+        const step = await t.order("extend");
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        expect(t.outcome(step.orderId)).toBe("applied");
+        expect(t.applies.tried).toBe(2);
+        expect(t.extended).toHaveLength(1);
+    });
+
+    it("ends as refused_refunded when the router refuses the extension for good", async () => {
+        const t = setup({ payAt: testNow + 60_000, refuseApplies: true });
+        const step = await t.order("extend");
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        expect(t.outcome(step.orderId)).toBe("refused_refunded");
+        expect(t.applies.tried).toBe(1);
+        expect(t.payments.abandoned).toEqual([{ orderId: step.orderId, reason: "not_applied" }]);
+    });
+
+    it("ends as not_confirmed when the apply keeps failing until the prompt would close", async () => {
+        const t = setup({ payAt: testNow + 60_000, failApplies: Infinity });
+        const step = await t.order("extend");
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        expect(t.outcome(step.orderId)).toBe("not_confirmed");
+        expect(t.extended).toEqual([]);
+        expect(t.clock.now).toBeGreaterThanOrEqual(close);
+    });
+
+    it("watches to the later close when a second prompt for the order is aborted", async () => {
+        const t = setup();
+        const step = await t.order("extend");
+        const second: { at?: number; done?: Promise<void> } = {};
+        t.hooks.onLook = () => {
+            if (second.done === undefined && t.clock.now >= testNow + 2 * 60_000) {
+                second.at = t.clock.now;
+                second.done = t.prompt(step, "bugnet_extend");
+            }
+        };
+        await t.prompt(step, "bugnet_extend");
+        await vi.waitFor(() => expect(t.watched(step.orderId)).toHaveLength(1));
+        await second.done;
+        expect(t.outcome(step.orderId)).toBe("unpaid");
+        const later = (second.at as number) + 5 * 60_000;
+        expect(t.clock.now).toBeGreaterThanOrEqual(later);
+        expect(t.clock.now).toBeLessThanOrEqual(later + 4 * payLookMs);
+    });
+
+    it("applies an allowance paid after the call went away, enabling the service once", async () => {
+        const r = await run("node", () => {});
+        const first = await fund(r);
+        const id = first.structured.orderId as string;
+        const claim = first.structured.claim as string;
+        const step = {
+            ...((await r.payments.dev.order({ orderId: id, claim })) as AwaitingPayment),
+            claim,
+        };
+        const abort = new AbortController();
+        let looks = 0;
+        r.answer = (req) => {
+            if (req.claim === undefined) return undefined;
+            looks += 1;
+            if (looks === 3) abort.abort();
+            if (r.clock.now >= testNow + 60_000) r.payments.dev.pay(id);
+            return undefined;
+        };
+        const args = { orderId: id, claim, handle: testHandle };
+        await withToolCall(abort.signal, () =>
+            redeemWithPrompt(r.deps, server, ctx, step, args, "bugnet_x402_budget"),
+        );
+        const lines = () => r.lines.filter((l) => l.includes("aborted pay prompt"));
+        await vi.waitFor(() => expect(lines()).toHaveLength(1));
+        expect(JSON.parse(lines()[0] as string)).toEqual(
+            expect.objectContaining({ orderId: id, outcome: "applied" }),
+        );
+        expect(r.enables).toHaveLength(1);
+        expect(r.lines.join("\n")).not.toContain(claim);
     });
 
     it("leaves a start to the agent, since a sandbox nobody knows of is waste", async () => {
