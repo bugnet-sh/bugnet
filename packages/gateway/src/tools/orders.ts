@@ -147,6 +147,8 @@ function stepKind(r: AwaitingPayment): Record<string, unknown> {
     if (orderKinds.has(r.kind)) out.kind = r.kind;
     const a = r.allowanceMicros;
     if (typeof a === "number" && Number.isSafeInteger(a) && a >= 0) out.allowanceMicros = a;
+    const m = r.minutes;
+    if (typeof m === "number" && Number.isSafeInteger(m) && m > 0) out.minutes = m;
     return out;
 }
 

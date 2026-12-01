@@ -319,17 +319,23 @@ describe("bugnet_start with payment windows", () => {
         expect(payments.orders).toEqual([]);
     });
 
-    it("calls the package busy when no server is free for any window", async () => {
+    it("says no server can take a window when the longest window is 0", async () => {
         const none = (req: PricePackageRequest) =>
             req.minutes === 0
                 ? packageOption(req.packageId, 50_000n)
                 : packageOption(req.packageId, 0n, {
                       available: false,
                       unavailableReason: "exceeds_lifetime",
+                      maxWindowMinutes: 0,
                   });
         const { client, deps, payments } = await setup({ price: none });
         const r = await callTool(client, "bugnet_start", start(deps, { minutes: 60 }));
-        expect(r.text).toBe("package small-10m is busy now, try again soon.");
+        expect(r.text).toBe(
+            "start: no server can take a window of small-10m now, so nothing was charged. Try " +
+                "again in a minute.",
+        );
+        expect(r.text).not.toMatch(/0 min/);
+        expect(r.structured).toEqual({ message: r.text, maxWindowMinutes: 0 });
         expect(payments.orders).toEqual([]);
     });
 
@@ -633,6 +639,41 @@ describe("bugnet_start fails closed when the window is not what Payments holds",
         expect(tokenClaims(seen.create?.orderToken ?? "").minutes).toBe(60);
     });
 
+    it("gives the window's minutes in the payment step and the redeem answers", async () => {
+        const payments = testPayments(undefined, { requirePayment: true });
+        const { client, deps } = await setup({ payments });
+        const step = await callTool<{ orderId: string; claim: string; minutes?: number }>(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        );
+        expect(step.structured.minutes).toBe(60);
+        const redeem = { orderId: step.structured.orderId, claim: step.structured.claim };
+        const unpaid = await callTool<{ minutes?: number }>(client, "bugnet_redeem", {
+            ...redeem,
+            quoteId: signed(deps),
+        });
+        expect(unpaid.isError).toBe(true);
+        expect(unpaid.structured.minutes).toBe(60);
+        payments.dev.pay(step.structured.orderId);
+        const paid = await callTool<{ minutes?: number; handle: string }>(client, "bugnet_redeem", {
+            ...redeem,
+            quoteId: signed(deps),
+        });
+        expect(paid.isError).toBe(false);
+        expect(paid.structured.minutes).toBe(60);
+        const plain = await callTool<Record<string, unknown>>(client, "bugnet_start", start(deps));
+        expect(plain.structured).not.toHaveProperty("minutes");
+        payments.dev.pay(plain.structured.orderId as string);
+        const started = await callTool<Record<string, unknown>>(client, "bugnet_redeem", {
+            orderId: plain.structured.orderId,
+            claim: plain.structured.claim,
+            quoteId: signed(deps),
+        });
+        expect(started.isError).toBe(false);
+        expect(started.structured).not.toHaveProperty("minutes");
+    });
+
     it.each([
         ["windows off", { toml: "" }],
         [
@@ -728,7 +769,11 @@ describe("bugnet_start and the router's window answers", () => {
         ["WINDOW_INVALID", Code.InvalidArgument],
     ])("says a window the router refused at start is refunded, on %s", async (reason, code) => {
         const { client, deps, payments } = await setup({
-            impl: createRefused(reason, code, { minutes: "60", max_window_minutes: "40" }),
+            impl: createRefused(reason, code, {
+                package_id: "small-10m",
+                minutes: "60",
+                max_window_minutes: "40",
+            }),
         });
         const r = await callTool(
             client,
@@ -750,6 +795,38 @@ describe("bugnet_start and the router's window answers", () => {
             maxWindowMinutes: 40,
         });
         // The router recorded it failed and refunds it, so nothing is abandoned on top
+        expect(payments.abandoned).toEqual([]);
+    });
+
+    it.each([
+        ["EXCEEDS_LIFETIME", Code.FailedPrecondition],
+        ["WINDOW_INVALID", Code.InvalidArgument],
+    ])("never names a longest window of 0 min, on %s", async (reason, code) => {
+        const { client, deps, payments } = await setup({
+            impl: createRefused(reason, code, {
+                package_id: "small-10m",
+                minutes: "60",
+                max_window_minutes: "0",
+            }),
+        });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            { toolUseId: "toolu_no_window" },
+        );
+        expect(r.text).toBe(
+            "start: the 60-minute window of order toolu_no_window could not start, so its " +
+                "payment is refunded automatically. Do not pay it again. No server can take a " +
+                "window of small-10m now, so try again in a minute.",
+        );
+        expect(r.text).not.toMatch(/0 min/);
+        expect(r.structured).toEqual({
+            message: r.text,
+            orderId: "toolu_no_window",
+            refusal: "abandoned",
+            maxWindowMinutes: 0,
+        });
         expect(payments.abandoned).toEqual([]);
     });
 
@@ -776,11 +853,15 @@ describe("bugnet_start and the router's window answers", () => {
         });
         expect(r.text).toBe(
             `start: the 60-minute window of order ${id} could not start, so its payment is ` +
-                "refunded automatically. Do not pay it again. No server can take a longer window " +
-                "now, so call bugnet_start without minutes once the user agrees to its price, " +
-                "then bugnet_extend if the work runs over.",
+                "refunded automatically. Do not pay it again. No server can take a window now, " +
+                "so try again in a minute.",
         );
-        expect(r.structured).toEqual({ message: r.text, orderId: id, refusal: "abandoned" });
+        expect(r.structured).toEqual({
+            message: r.text,
+            orderId: id,
+            refusal: "abandoned",
+            maxWindowMinutes: 0,
+        });
     });
 
     it("names the window when its price changed, and only for a window", async () => {

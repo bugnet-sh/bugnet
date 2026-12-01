@@ -356,7 +356,11 @@ function windowRefusal(packageId: string, minutes: number, o: PackageOption): Ga
     if (max === 0) {
         return new GatewayError(
             "invalid",
-            `package ${packageId} is ${unavailableWords("no_candidate")}`,
+            `start: no server can take a window of ${packageId} now, so nothing was charged. ` +
+                "Try again in a minute",
+            null,
+            null,
+            { maxWindowMinutes: 0 },
         );
     }
     return new GatewayError(
@@ -804,6 +808,8 @@ export async function startPaid(
             handle,
             orderId: order.orderId,
             ...(txUrl ? { transactionUrl: txUrl } : {}),
+            // Only for an order that holds a window, so a client counts the minutes it paid for
+            ...(order.minutes !== undefined ? { minutes: order.minutes } : {}),
             ...view,
             ...summary.fields,
             ...(x402?.view ? { x402: x402.view } : {}),

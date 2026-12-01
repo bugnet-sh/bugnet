@@ -63,12 +63,15 @@ export function paidWithoutWindow(orderId: string, minutes: number): GatewayErro
     );
 }
 
-const minutesShape = /^[1-9]\d{0,4}$/;
-
-function metaMinutes(meta: Record<string, string>, key: string): number | null {
+// Decimal strings, so a longest window of 0 reads as none free and never as a window
+function metaMinutes(meta: Record<string, string>, key: string, zero = false): number | null {
     const raw = meta[key] ?? "";
-    return minutesShape.test(raw) ? Number(raw) : null;
+    if (!/^\d{1,5}$/.test(raw)) return null;
+    const n = Number(raw);
+    return n > 0 || zero ? n : null;
 }
+
+const packageShape = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 const refusedAtStart = new Set(["WINDOW_INVALID", "EXCEEDS_LIFETIME"]);
 
@@ -78,14 +81,18 @@ export function windowRefusedAtStart(e: unknown, order: PaidOrder): GatewayError
     if (!refusedAtStart.has(errorReason(e) ?? "")) return null;
     const meta = errorMetadata(e);
     const minutes = metaMinutes(meta, "minutes") ?? order.minutes;
-    const max = metaMinutes(meta, "max_window_minutes");
+    const max = metaMinutes(meta, "max_window_minutes", true);
+    const pkg = packageShape.test(meta.package_id ?? "") ? (meta.package_id as string) : null;
     const id = order.orderId;
     const next =
-        max !== null
+        max !== null && max > 0
             ? `The longest window now is ${max} min, so call bugnet_start with minutes ${max} or ` +
               "less once the user agrees to its price"
-            : "No server can take a longer window now, so call bugnet_start without minutes " +
-              "once the user agrees to its price, then bugnet_extend if the work runs over";
+            : max === 0
+              ? `No server can take a window${pkg !== null ? ` of ${pkg}` : ""} now, so try ` +
+                "again in a minute"
+              : "No server can take a longer window now, so call bugnet_start without minutes " +
+                "once the user agrees to its price, then bugnet_extend if the work runs over";
     return new GatewayError(
         "invalid",
         `start: the ${minutes}-minute window of order ${id} could not start, so its payment is ` +
