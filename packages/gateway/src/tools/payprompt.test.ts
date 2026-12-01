@@ -33,7 +33,18 @@ import {
 } from "../testing/harness.ts";
 import { serviceId, type X402Method } from "../x402/lines.ts";
 import type { AwaitingPayment, OrderRequest, OrderResult } from "../payments/port.ts";
-import { orderLife, payLookMs, promptMessage, promptWait } from "./payprompt.ts";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
+import { withToolCall } from "../request.ts";
+import {
+    decideMs,
+    lookMs,
+    orderLife,
+    payLookMs,
+    promptMessage,
+    promptWait,
+    waitWithPrompt,
+    watchOrder,
+} from "./payprompt.ts";
 
 const claudeCode = "claude-code/2.1.326 (cli)";
 
@@ -60,7 +71,7 @@ interface Run {
     answer?: (req: OrderRequest) => OrderResult | undefined | Promise<OrderResult | undefined>;
     // The gateway's clock, which the dev ledger shares
     clock: { now: number };
-    // False answers as Payments f88af40, live today, whose payment steps name no expiry
+    // False answers as Payments f88af40, whose payment steps name no expiry
     expiry: boolean;
 }
 
@@ -470,8 +481,8 @@ describe("a payment that is still confirming as the prompt closes", () => {
         expect(res.text).toContain(
             `redeem: Bugnet is still checking whether order ${id} was paid. Call bugnet_redeem ` +
                 `with orderId "${id}", claim "${claim}" and quoteId "${first.quoteId}" in a ` +
-                "minute: it finishes the order if the payment landed, or answers that the " +
-                "order expired unpaid. Do not pay it again before then.",
+                "minute: it finishes the order if a payment landed, or answers that the order " +
+                "expired unpaid. Do not pay this order again until bugnet_redeem answers.",
         );
         expect(res.text).not.toMatch(/still confirming/);
         expect(res.structured).toEqual(
@@ -667,17 +678,45 @@ describe("a redeem in an order's last minute", () => {
         expect(res.text).toBe(
             `redeem: Bugnet is still checking whether order ${id} was paid. Call bugnet_redeem ` +
                 `with the handle, orderId "${id}" and claim "${claim}" in a minute: it finishes ` +
-                "the order if the payment landed, or answers that the order expired unpaid. Do " +
-                "not pay it again before then.",
+                "the order if a payment landed, or answers that the order expired unpaid. Do " +
+                "not pay this order again until bugnet_redeem answers.",
         );
         expect(res.structured).toEqual(
             expect.objectContaining({ orderId: id, claim, refusal: "settling" }),
         );
+        // The watch holds no longer than Payments' decision window past the expiry
+        expect(r.clock.now - testNow).toBeLessThanOrEqual(
+            5 * 60_000 + decideMs + payLookMs + lookMs,
+        );
+    });
+
+    it("shows the pay line only until the expiry, then a note that names the order", async () => {
+        const r = await run(claudeCode, () => {});
+        decideAt(r, deadline + 30_000);
+        const first = await fund(r);
+        const id = orderOf(r);
+        const notes: { at: number; message: string }[] = [];
+        r.client.setNotificationHandler("notifications/progress", (n) => {
+            notes.push({ at: r.clock.now, message: String(n.params.message) });
+        });
+        await callTool(
+            r.client,
+            "bugnet_redeem",
+            { orderId: id, claim: first.structured.claim, handle: testHandle },
+            { meta: { progressToken: "p1" } },
+        );
+        const payNote = `Pay $1.003 USDC here: http://127.0.0.1:8787/o/${id}`;
+        expect(notes.map((n) => n.message)).toEqual(
+            expect.arrayContaining([payNote, `waiting for Bugnet to confirm order ${id}`]),
+        );
+        for (const n of notes.filter((n) => n.message === payNote)) {
+            expect(n.at).toBeLessThan(deadline + payLookMs);
+        }
     });
 
     it("judges a settling answer by when it came, not when the look began", async () => {
         const r = await run(claudeCode, () => {});
-        // The redeem's own look, which names the handle, sent at 4:00 and answered 70 s later
+        // The redeem's own look, which names the handle, sent at 4 min and answered 70 s later
         r.answer = (req) => {
             if (r.clock.now < testNow + 4 * 60_000 || req.handleSha256 === undefined)
                 return undefined;
@@ -715,6 +754,145 @@ describe("a redeem in an order's last minute", () => {
         });
         expect(res.text).toMatch(/^redeem: Bugnet is still checking whether order /);
         expect(res.structured).not.toHaveProperty("refusal");
+    });
+});
+
+describe("a redeem that follows the neutral answer", () => {
+    const deadline = testNow + 5 * 60_000;
+
+    // An opened pay page and no money, so Payments answers settling until it decides
+    function decideAt(r: Run, at: number): void {
+        r.answer = (req) =>
+            r.clock.now >= deadline && r.clock.now < at && req.claim !== undefined
+                ? { status: "refused", orderId: req.orderId, reason: "settling" }
+                : undefined;
+    }
+
+    it("holds in Claude Code until the order lapses, then names its own paid tool", async () => {
+        const r = await run(claudeCode, () => {});
+        decideAt(r, deadline + 80_000);
+        const first = await fund(r);
+        const id = orderOf(r);
+        r.clock.now = deadline + 30_000;
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            handle: testHandle,
+        });
+        expect(r.asked).toHaveLength(1);
+        expect(res.text).toBe(expired(id, "bugnet_x402_budget"));
+        expect(r.clock.now).toBeLessThanOrEqual(deadline + 30_000 + decideMs + payLookMs);
+    });
+
+    it("finishes a payment that was really confirming, in the same call", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await fund(r);
+        const id = orderOf(r);
+        let confirming = 2;
+        r.answer = (req) => {
+            if (req.claim === undefined) return undefined;
+            if (confirming-- > 0) return { status: "refused", orderId: id, reason: "settling" };
+            r.payments.dev.pay(id);
+            return undefined;
+        };
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            handle: testHandle,
+        });
+        expect(res.isError).toBe(false);
+        expect(r.enables).toHaveLength(1);
+    });
+
+    it("answers a client with no prompts that it cannot tell yet, never a payment", async () => {
+        const r = await run("node", () => {});
+        decideAt(r, deadline + 80_000);
+        const first = await fund(r);
+        const id = first.structured.orderId as string;
+        const claim = first.structured.claim as string;
+        r.clock.now = deadline + 30_000;
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim,
+            handle: testHandle,
+        });
+        expect(res.text).toBe(
+            `redeem: Bugnet is still checking whether order ${id} was paid. Call bugnet_redeem ` +
+                `with the handle, orderId "${id}" and claim "${claim}" in a minute: it finishes ` +
+                "the order if a payment landed, or answers that the order expired unpaid. Do " +
+                "not pay this order again until bugnet_redeem answers.",
+        );
+        r.clock.now = deadline + 90_000;
+        const later = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim,
+            handle: testHandle,
+        });
+        expect(later.text).toBe(expired(id, "bugnet_x402_budget"));
+    });
+
+    it.each([
+        ["an extension", "bugnet_extend"],
+        ["a start", "bugnet_start"],
+    ])("names %s's own tool once it lapsed", async (_n, tool) => {
+        const r = await run("node", () => {});
+        const first = tool === "bugnet_extend" ? await extend(r) : await start(r);
+        const id = first.structured.orderId as string;
+        r.clock.now = testNow + 16 * 60_000;
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            ...(tool === "bugnet_extend" ? { handle: testHandle } : {}),
+        });
+        expect(res.text).toBe(expired(id, tool));
+    });
+});
+
+describe("the tool limit while the call holds", () => {
+    const awaiting: AwaitingPayment = {
+        status: "payment_required",
+        orderId: "ord_2",
+        payUrl: "https://pay.bugnet.sh/o/ord_2",
+        paymentRequired: { x402Version: 2, accepts: [{ amount: "1003000" }] },
+        kind: "allowance",
+        allowanceMicros: 1_000_000,
+    };
+    const ctx = {
+        mcpReq: { _meta: {}, send: async () => ({}), notify: async () => {} },
+    } as unknown as ServerContext;
+    const server = { server: {} } as unknown as McpServer;
+
+    function held() {
+        const clock = { now: testNow };
+        const deps = testDeps({
+            payments: testPayments(() => awaiting),
+            now: () => clock.now,
+            sleep: async (ms) => {
+                clock.now += ms;
+            },
+        });
+        const extensions: number[] = [];
+        const within = <T>(work: () => Promise<T>) =>
+            withToolCall(new AbortController().signal, work, (ms) => extensions.push(ms));
+        return { clock, deps, extensions, within };
+    }
+
+    it("covers a watch to the end of Payments' decision window, then one tool budget", async () => {
+        const { clock, deps, extensions, within } = held();
+        const end = testNow + 30_000;
+        await within(() => watchOrder(deps, ctx, awaiting, "c".repeat(43), end));
+        expect(extensions[0]).toBeGreaterThanOrEqual(end + decideMs - testNow);
+        expect(extensions.at(-1)).toBe(deps.config.limits.tool_budget);
+        expect(clock.now).toBeGreaterThanOrEqual(end + decideMs);
+        expect(clock.now).toBeLessThanOrEqual(end + decideMs + payLookMs);
+    });
+
+    it("covers a prompt's whole wait, then one tool budget", async () => {
+        const { deps, extensions, within } = held();
+        const wait = promptWait(awaiting, null, deps.config.limits.pay_wait, testNow);
+        await within(() => waitWithPrompt(deps, server, ctx, awaiting, "c".repeat(43), null));
+        expect(extensions[0]).toBeGreaterThanOrEqual(wait);
+        expect(extensions.at(-1)).toBe(deps.config.limits.tool_budget);
     });
 });
 

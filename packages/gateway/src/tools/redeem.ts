@@ -53,6 +53,7 @@ import {
     type RetryWith,
 } from "./orders.ts";
 import {
+    holdSettling,
     orderExpiry,
     orderKind,
     payLine,
@@ -227,12 +228,34 @@ function unsureOrder(orderId: string, again: string, claim: string, settling: bo
     return new GatewayError(
         "unavailable",
         `redeem: Bugnet is still checking whether order ${orderId} was paid. Call ${again} in a ` +
-            "minute: it finishes the order if the payment landed, or answers that the order " +
-            "expired unpaid. Do not pay it again before then",
+            "minute: it finishes the order if a payment landed, or answers that the order " +
+            "expired unpaid. Do not pay this order again until bugnet_redeem answers",
         null,
         null,
         { orderId, claim, ...(settling ? { refusal: "settling" } : {}) },
     );
+}
+
+// Refusals that ask for a new order from the paid tool that made this one
+const spentReasons: ReadonlySet<string> = new Set(["order_expired", "payment_late"]);
+
+// A refusal names no kind, and Payments refuses a look naming the wrong kind as terms_mismatch
+async function makerOf(
+    deps: Deps,
+    request: ClaimOrderRequest,
+    budget: Budget,
+): Promise<OrderTool | undefined> {
+    const wrong = (kind: OrderKind) =>
+        deps.payments.order({ ...request, kind }, budget.signal(5_000)).then(
+            (r) => r.status === "refused" && r.reason === "terms_mismatch",
+            () => null,
+        );
+    const [notAllowance, notExtend] = await Promise.all([wrong("allowance"), wrong("extend")]);
+    // Only a wrong kind proves Payments compared kinds, so no mismatch at all tells nothing
+    if (notAllowance && notExtend) return "bugnet_start";
+    if (notAllowance && notExtend === false) return "bugnet_extend";
+    if (notAllowance === false && notExtend) return "bugnet_x402_budget";
+    return undefined;
 }
 
 // A client that shows a pushed URL prompt gets the link as one, unless the call carried a payment
@@ -339,12 +362,16 @@ export async function redeemOrder(
         } else if (opts.prompt && settling(order)) {
             // A payment that landed as the prompt closed is finished in the same call
             order = await waitForPayment(deps, ctx, order, look, budget, reserve, settling);
+        } else if (opts.wait && settling(order) && takesUrlPrompts()) {
+            // Payments is deciding a payment or a lapsed order whose pay page was opened
+            await holdSettling(deps, ctx, order, orderId, claim);
+            return await redeemOrder(deps, server, ctx, args, { wait: false, expiry: null });
         }
+        const pastExpiry = typeof opts.expiry === "number" && answeredAt >= opts.expiry;
         // Settling is a payment only when Payments named an expiry and answered before it
-        const lapsed =
-            opts.expiry !== undefined && (opts.expiry === null || answeredAt >= opts.expiry);
+        const unsure = opts.wait || opts.expiry === null || pastExpiry;
         if (order.status === "payment_required") {
-            if (lapsed && opts.expiry !== null) {
+            if (pastExpiry) {
                 throw unsureOrder(order.orderId, again, claim, false);
             }
             return paymentRequiredResult(order, {
@@ -360,10 +387,13 @@ export async function redeemOrder(
         if (order.status === "refused") {
             const paid = paidOrderRefusal(order, quoteId !== undefined ? "start" : "x402", orderId);
             if (paid) throw paid;
-            if (lapsed && settling(order)) {
+            if (unsure && settling(order)) {
                 throw unsureOrder(order.orderId ?? orderId, again, claim, true);
             }
-            const origin = opts.maker ?? opts.origin;
+            const origin =
+                opts.maker ??
+                opts.origin ??
+                (spentReasons.has(order.reason) ? await makerOf(deps, request, budget) : undefined);
             throw refusalError(order, "redeem", "bugnet_redeem", {
                 sentOrderId: orderId,
                 handleSent: handle !== undefined,

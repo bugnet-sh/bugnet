@@ -232,7 +232,7 @@ describe("bugnet_redeem", () => {
         expect(applied).toEqual([]);
     });
 
-    it("asks to call again while the payment is still confirming", async () => {
+    it("never calls a settling order a payment, since its own call cannot know the expiry", async () => {
         const payments = testPayments(() => ({
             status: "refused",
             orderId: "ord_s",
@@ -245,10 +245,12 @@ describe("bugnet_redeem", () => {
             claim: "C".repeat(43),
         });
         expect(r.text).toBe(
-            "redeem: the payment for order ord_s is still confirming. Call bugnet_redeem with " +
-                `orderId "ord_s" and claim "${"C".repeat(43)}", and do not pay again. Retry ` +
-                "after 2 s.",
+            "redeem: Bugnet is still checking whether order ord_s was paid. Call bugnet_redeem " +
+                `with orderId "ord_s" and claim "${"C".repeat(43)}" in a minute: it finishes the ` +
+                "order if a payment landed, or answers that the order expired unpaid. Do not " +
+                "pay this order again until bugnet_redeem answers.",
         );
+        expect(r.text).not.toMatch(/still confirming|the payment for/);
         expect(r.structured).toEqual(
             expect.objectContaining({
                 orderId: "ord_s",

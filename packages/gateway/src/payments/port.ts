@@ -228,7 +228,7 @@ export interface AwaitingPayment {
     // The order's kind and allowance, so a local wallet can tell an allowance from sandbox time
     kind?: OrderKind;
     allowanceMicros?: number;
-    // When the order stops being payable, ISO UTC, absent from Payments before feat/order-minutes
+    // When the order stops being payable, ISO UTC, which older Payments leaves out
     expiresAt?: string;
 }
 

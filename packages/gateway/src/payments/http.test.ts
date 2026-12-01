@@ -91,7 +91,7 @@ describe("HttpPayments.order", () => {
             claim: "C".repeat(43),
             kind: "allowance",
             allowanceMicros: 1_000_000,
-            // Payments from feat/order-minutes names when the order stops being payable
+            // When the order stops being payable, which older Payments leaves out
             expiresAt: "2026-11-05T12:05:00.000Z",
             payUrl: "https://pay.bugnet.sh/o/ord_1",
             paymentRequired: { x402Version: 2, accepts: [] },

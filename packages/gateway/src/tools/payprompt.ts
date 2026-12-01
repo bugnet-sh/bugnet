@@ -10,7 +10,7 @@ import { withProgress, type Deps } from "./common.ts";
 // The pause between two looks at an order the user is paying
 export const payLookMs = 3_000;
 // What one look at the order may take, after which the next look tries again
-const lookMs = 10_000;
+export const lookMs = 10_000;
 // Payments' unpaid_ttl and unpaid_allowance_order_ttl, for answers that name no expiry
 const orderLifeMs = 15 * 60_000;
 const allowanceOrderLifeMs = 5 * 60_000;
@@ -121,26 +121,29 @@ async function closePrompt(server: McpServer, ctx: ServerContext, id: string): P
         .catch(() => {});
 }
 
-// Looks at the order every few seconds while it is waiting and still holds, as Payments answers
+// Looks at the order every few seconds while still holds for Payments' latest answer
 async function lookWhile(
     deps: Deps,
     ctx: ServerContext,
-    order: AwaitingPayment,
-    claim: string,
-    still: () => boolean,
+    first: OrderResult,
+    look: { orderId: string; claim: string; note: string },
+    still: (current: OrderResult) => boolean,
 ): Promise<OrderResult> {
     const pause =
         deps.sleep ??
         ((ms: number, signal: AbortSignal | undefined) =>
             sleep(ms, undefined, signal ? { signal } : {}));
-    const look = () =>
-        deps.payments.order({ orderId: order.orderId, claim }, AbortSignal.timeout(lookMs));
-    let current: OrderResult = order;
+    const ask = () =>
+        deps.payments.order(
+            { orderId: look.orderId, claim: look.claim },
+            AbortSignal.timeout(lookMs),
+        );
+    let current = first;
     await withProgress(
         ctx,
-        payLine(order),
+        look.note,
         async () => {
-            while (awaitingPayment(current) && still()) {
+            while (still(current)) {
                 const signal = toolCallSignal();
                 if (signal?.aborted) break;
                 try {
@@ -149,7 +152,7 @@ async function lookWhile(
                     break;
                 }
                 try {
-                    current = await look();
+                    current = await ask();
                 } catch {
                     // Payments answering slowly is no answer, so the next look tries again
                 }
@@ -158,6 +161,11 @@ async function lookWhile(
         { now: true },
     );
     return current;
+}
+
+// The progress note once an order can no longer be paid, so no one is asked to pay it late
+function confirmNote(orderId: string): string {
+    return `waiting for Bugnet to confirm order ${orderId}`;
 }
 
 // Shows the pay link as a prompt and looks at the order until it is paid, refused or out of time
@@ -174,7 +182,14 @@ export async function waitWithPrompt(
     const id = promptId(order.orderId);
     showPrompt(ctx, order, id, promptMessage(order, kind));
     const until = deps.now() + wait;
-    const current = await lookWhile(deps, ctx, order, claim, () => deps.now() < until);
+    const look = { orderId: order.orderId, claim, note: payLine(order) };
+    const current = await lookWhile(
+        deps,
+        ctx,
+        order,
+        look,
+        (o) => awaitingPayment(o) && deps.now() < until,
+    );
     await closePrompt(server, ctx, id);
     // What follows the payment gets a whole tool budget of its own
     extendToolCall(deps.config.limits.tool_budget);
@@ -191,7 +206,42 @@ export async function watchOrder(
 ): Promise<OrderResult> {
     const until = end + decideMs;
     extendToolCall(Math.max(0, until - deps.now()) + deps.config.limits.tool_budget);
-    const current = await lookWhile(deps, ctx, order, claim, () => deps.now() < until);
+    const look = { orderId: order.orderId, claim };
+    const open = await lookWhile(
+        deps,
+        ctx,
+        order,
+        { ...look, note: payLine(order) },
+        (o) => awaitingPayment(o) && deps.now() < end,
+    );
+    const current = await lookWhile(
+        deps,
+        ctx,
+        open,
+        { ...look, note: confirmNote(order.orderId) },
+        (o) => awaitingPayment(o) && deps.now() < until,
+    );
+    extendToolCall(deps.config.limits.tool_budget);
+    return current;
+}
+
+// Holds a redeem whose order Payments is still deciding, which may be a payment or a lapsed order
+export async function holdSettling(
+    deps: Deps,
+    ctx: ServerContext,
+    first: OrderResult,
+    orderId: string,
+    claim: string,
+): Promise<OrderResult> {
+    const until = deps.now() + decideMs;
+    extendToolCall(decideMs + deps.config.limits.tool_budget);
+    const current = await lookWhile(
+        deps,
+        ctx,
+        first,
+        { orderId, claim, note: confirmNote(orderId) },
+        (o) => o.status === "refused" && o.reason === "settling" && deps.now() < until,
+    );
     extendToolCall(deps.config.limits.tool_budget);
     return current;
 }
