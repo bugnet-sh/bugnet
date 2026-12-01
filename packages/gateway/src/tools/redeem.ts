@@ -52,7 +52,14 @@ import {
     type PaymentStepContext,
     type RetryWith,
 } from "./orders.ts";
-import { orderExpiry, orderKind, payLine, promptWait, waitWithPrompt } from "./payprompt.ts";
+import {
+    orderExpiry,
+    orderKind,
+    payLine,
+    promptWait,
+    waitWithPrompt,
+    watchOrder,
+} from "./payprompt.ts";
 import { placeReserveMs, startPaid } from "./sandbox.ts";
 
 export const redeemInput = z.object({
@@ -198,8 +205,8 @@ export interface RedeemOptions {
     origin?: OrderTool;
     // The paid tool that makes an order of this kind, for a refusal that asks for a new one
     maker?: OrderTool;
-    // False when a settling answer may come from an order past its life rather than a payment
-    inLife?: boolean;
+    // Payments' expiry after a prompt or watch, null when it named none, absent on a plain redeem
+    expiry?: number | null;
 }
 
 const toolKinds: Readonly<Record<OrderTool, OrderKind | null>> = {
@@ -215,8 +222,8 @@ const makers: Readonly<Record<OrderKind, OrderTool>> = {
     allowance: "bugnet_x402_budget",
 };
 
-// Settling after a prompt on an order of unknown age may be a late payment or a lapsed order
-function unsureSettling(orderId: string, again: string, claim: string): GatewayError {
+// An answer that may come from a lapsed order, never called a payment nor offered to be paid
+function unsureOrder(orderId: string, again: string, claim: string, settling: boolean) {
     return new GatewayError(
         "unavailable",
         `redeem: Bugnet is still checking whether order ${orderId} was paid. Call ${again} in a ` +
@@ -224,7 +231,7 @@ function unsureSettling(orderId: string, again: string, claim: string): GatewayE
             "expired unpaid. Do not pay it again before then",
         null,
         null,
-        { orderId, claim, refusal: "settling" },
+        { orderId, claim, ...(settling ? { refusal: "settling" } : {}) },
     );
 }
 
@@ -248,21 +255,18 @@ export async function redeemWithPrompt(
         ...(kind ? { maker: makers[kind] } : {}),
     };
     const end = orderExpiry(order);
-    if (promptWait(order, toolKinds[tool], deps.config.limits.pay_wait, deps.now()) === 0) {
-        // Too little of the order's life is left for a prompt, so the agent gets the step to show
-        return redeemOrder(deps, server, ctx, args, {
-            wait: false,
-            ...from,
-            inLife: end !== null && deps.now() < end,
-        });
+    const wait = promptWait(order, toolKinds[tool], deps.config.limits.pay_wait, deps.now());
+    if (wait === 0 && end !== null) {
+        // Too little life is left for a prompt, so the call holds until Payments decides the order
+        await watchOrder(deps, ctx, order, args.claim, end);
+        return redeemOrder(deps, server, ctx, args, { wait: false, ...from, expiry: end });
     }
     await waitWithPrompt(deps, server, ctx, order, args.claim, toolKinds[tool]);
     return redeemOrder(deps, server, ctx, args, {
         wait: false,
         prompt: "shown",
         ...from,
-        // Without Payments' expiry only a fresh order has a known age, and a replay passes for one
-        inLife: end !== null || order.claim !== undefined,
+        expiry: end,
     });
 }
 
@@ -306,9 +310,13 @@ export async function redeemOrder(
             ...(handle !== undefined ? { handle: true } : {}),
         };
         const again = retryCall("bugnet_redeem", orderId, retry);
+        // When the last answer came, which tells a payment from a lapsed order near the expiry
+        let answeredAt = deps.now();
         const look = async (): Promise<OrderResult> => {
             try {
-                return await deps.payments.order(request, budget.signal(30_000, reserve));
+                const answer = await deps.payments.order(request, budget.signal(30_000, reserve));
+                answeredAt = deps.now();
+                return answer;
             } catch {
                 // A redeem is a retry by claim, so the user may have paid
                 throw new GatewayError(
@@ -332,7 +340,13 @@ export async function redeemOrder(
             // A payment that landed as the prompt closed is finished in the same call
             order = await waitForPayment(deps, ctx, order, look, budget, reserve, settling);
         }
+        // Settling is a payment only when Payments named an expiry and answered before it
+        const lapsed =
+            opts.expiry !== undefined && (opts.expiry === null || answeredAt >= opts.expiry);
         if (order.status === "payment_required") {
+            if (lapsed && opts.expiry !== null) {
+                throw unsureOrder(order.orderId, again, claim, false);
+            }
             return paymentRequiredResult(order, {
                 tool: "bugnet_redeem",
                 sentOrderId: orderId,
@@ -346,8 +360,8 @@ export async function redeemOrder(
         if (order.status === "refused") {
             const paid = paidOrderRefusal(order, quoteId !== undefined ? "start" : "x402", orderId);
             if (paid) throw paid;
-            if (opts.inLife === false && settling(order)) {
-                throw unsureSettling(order.orderId ?? orderId, again, claim);
+            if (lapsed && settling(order)) {
+                throw unsureOrder(order.orderId ?? orderId, again, claim, true);
             }
             const origin = opts.maker ?? opts.origin;
             throw refusalError(order, "redeem", "bugnet_redeem", {

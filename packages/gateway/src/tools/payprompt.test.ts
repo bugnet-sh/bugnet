@@ -254,6 +254,10 @@ const again = (tool: string) => `Calling ${tool} again opens a second order.`;
 
 const reply = "Reply to the user now, as text, with exactly this line:";
 
+const expired = (id: string, tool: string) =>
+    `payment refused: order_expired. Order ${id} can no longer be paid. Start a new order ` +
+    `with ${tool} and no orderId, once the user agrees to its price.`;
+
 // The guide's ask and pay line, then its redeem step and the closed prompt's status after it
 const closedGuide = (id: string, price: string, redeem: string) =>
     `${reply}\nPay ${price} USDC here: http://127.0.0.1:8787/o/${id}\nThen, in the same turn, ` +
@@ -563,20 +567,154 @@ describe("a create replayed under the same tool call id", () => {
         expect(second.text).not.toMatch(/still confirming/);
     });
 
-    it("shows no prompt for an order with a minute or less to live", async () => {
+    it("watches an order with a minute or less to live, with no prompt, until it lapses", async () => {
         const r = await run(claudeCode, () => {});
-        const first = await fund(r, {}, key);
+        await fund(r, {}, key);
         const id = orderOf(r);
         const second = await fund(r, {}, key);
         expect(r.asked).toHaveLength(1);
         expect(second.isError).toBe(true);
-        expect(second.structured.message).toBe(
-            `${reply}\nPay $1.003 USDC here: http://127.0.0.1:8787/o/${id}\nThen, in the same ` +
-                `turn, call bugnet_redeem with orderId and claim (orderId "${id}", claim ` +
-                `"${first.structured.claim as string}" and this sandbox's handle). It waits ` +
-                `for the payment. ${again("bugnet_x402_budget")}\nOrder ${id} is not paid ` +
-                "yet, and a payment can take a few seconds to confirm.",
+        expect(second.text).toBe(expired(id, "bugnet_x402_budget"));
+    });
+
+    it("on Payments with no expiry, never calls settling after the prompt a payment", async () => {
+        const r = await run(claudeCode, () => {}, '[limits]\npay_wait = "3m"\n');
+        r.expiry = false;
+        settleAfter(r, testNow + 5 * 60_000);
+        const first = await fund(r, {}, key);
+        const second = await fund(r, {}, key);
+        const id = orderOf(r);
+        expect(r.asked).toHaveLength(2);
+        expect(second.text).toContain(
+            `redeem: Bugnet is still checking whether order ${id} was paid. Call bugnet_redeem ` +
+                `with the handle, orderId "${id}" and claim "${first.structured.claim as string}" ` +
+                "in a minute",
         );
+        expect(second.text).not.toMatch(/still confirming/);
+    });
+});
+
+describe("a redeem in an order's last minute", () => {
+    const deadline = testNow + 5 * 60_000;
+
+    // Past its expiry Payments answers settling while an opened pay page's deposit is undecided
+    function decideAt(r: Run, at: number): void {
+        r.answer = (req) =>
+            r.clock.now >= deadline && r.clock.now < at && req.claim !== undefined
+                ? { status: "refused", orderId: req.orderId, reason: "settling" }
+                : undefined;
+    }
+
+    it.each([
+        ["names it", true],
+        ["names none", false],
+    ])(
+        "ends on the allowance's own tool and never a payment, when Payments %s",
+        async (_n, expiry) => {
+            const r = await run(claudeCode, () => {});
+            r.expiry = expiry;
+            decideAt(r, deadline + 80_000);
+            const first = await fund(r);
+            const id = orderOf(r);
+            const texts = [first.text];
+            let last = first;
+            for (let i = 0; i < 40 && r.clock.now < testNow + 9 * 60_000; i++) {
+                // The agent writes the pay line and calls again
+                r.clock.now += 8_000;
+                last = await callTool(r.client, "bugnet_redeem", {
+                    orderId: id,
+                    claim: first.structured.claim,
+                    handle: testHandle,
+                });
+                texts.push(last.text);
+                if (!last.text.includes("It waits for the payment")) break;
+            }
+            for (const t of texts) expect(t).not.toMatch(/still confirming/);
+            expect(last.text).toBe(expired(id, "bugnet_x402_budget"));
+            expect(r.enables).toEqual([]);
+        },
+    );
+
+    it("finishes a payment that lands while the order is watched", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await fund(r);
+        const id = orderOf(r);
+        r.answer = (req) => {
+            if (r.clock.now >= testNow + 4 * 60_000 + 30_000) r.payments.dev.pay(req.orderId ?? "");
+            return undefined;
+        };
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            handle: testHandle,
+        });
+        expect(r.asked).toHaveLength(1);
+        expect(res.isError).toBe(false);
+        expect(r.enables).toHaveLength(1);
+    });
+
+    it("says it cannot tell yet when Payments has not decided well after the expiry", async () => {
+        const r = await run(claudeCode, () => {});
+        decideAt(r, Infinity);
+        const first = await fund(r);
+        const id = orderOf(r);
+        const claim = first.structured.claim as string;
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim,
+            handle: testHandle,
+        });
+        expect(res.text).toBe(
+            `redeem: Bugnet is still checking whether order ${id} was paid. Call bugnet_redeem ` +
+                `with the handle, orderId "${id}" and claim "${claim}" in a minute: it finishes ` +
+                "the order if the payment landed, or answers that the order expired unpaid. Do " +
+                "not pay it again before then.",
+        );
+        expect(res.structured).toEqual(
+            expect.objectContaining({ orderId: id, claim, refusal: "settling" }),
+        );
+    });
+
+    it("judges a settling answer by when it came, not when the look began", async () => {
+        const r = await run(claudeCode, () => {});
+        // The redeem's own look, which names the handle, sent at 4:00 and answered 70 s later
+        r.answer = (req) => {
+            if (r.clock.now < testNow + 4 * 60_000 || req.handleSha256 === undefined)
+                return undefined;
+            if (req.claim === undefined) return undefined;
+            r.clock.now += 70_000;
+            return { status: "refused", orderId: req.orderId, reason: "settling" };
+        };
+        const res = await fund(r);
+        expect(res.text).toMatch(/^redeem: Bugnet is still checking whether order /);
+        expect(res.text).not.toMatch(/still confirming/);
+    });
+
+    it("never hands out the payment step for an order past its expiry", async () => {
+        const r = await run(claudeCode, () => {});
+        const first = await fund(r);
+        const id = orderOf(r);
+        const step = first.structured as unknown as AwaitingPayment;
+        // A Payments clock a little behind the gateway's still calls the order open
+        r.answer = (req) =>
+            r.clock.now >= deadline && req.claim !== undefined
+                ? {
+                      status: "payment_required",
+                      orderId: id,
+                      payUrl: step.payUrl,
+                      paymentRequired: { x402Version: 2, accepts: [{ amount: "1003000" }] },
+                      kind: "allowance",
+                      allowanceMicros: 1_000_000,
+                      expiresAt: new Date(deadline).toISOString(),
+                  }
+                : undefined;
+        const res = await callTool(r.client, "bugnet_redeem", {
+            orderId: id,
+            claim: first.structured.claim,
+            handle: testHandle,
+        });
+        expect(res.text).toMatch(/^redeem: Bugnet is still checking whether order /);
+        expect(res.structured).not.toHaveProperty("refusal");
     });
 });
 

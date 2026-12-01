@@ -16,6 +16,8 @@ const orderLifeMs = 15 * 60_000;
 const allowanceOrderLifeMs = 5 * 60_000;
 // Over one tool budget, so the looks after the prompt closes still find the order open
 export const expiryMarginMs = 60_000;
+// Payments' settle_grace and one deposit check, before an expired order with a deposit is decided
+export const decideMs = 90_000;
 
 // The amount of the first x402 option, read without trusting the payload's shape
 function stepPrice(r: AwaitingPayment): string | null {
@@ -119,20 +121,14 @@ async function closePrompt(server: McpServer, ctx: ServerContext, id: string): P
         .catch(() => {});
 }
 
-// Shows the pay link as a prompt and looks at the order until it is paid, refused or out of time
-export async function waitWithPrompt(
+// Looks at the order every few seconds while it is waiting and still holds, as Payments answers
+async function lookWhile(
     deps: Deps,
-    server: McpServer,
     ctx: ServerContext,
     order: AwaitingPayment,
     claim: string,
-    kind: OrderKind | null,
+    still: () => boolean,
 ): Promise<OrderResult> {
-    const wait = promptWait(order, kind, deps.config.limits.pay_wait, deps.now());
-    extendToolCall(wait + deps.config.limits.tool_budget);
-    const id = promptId(order.orderId);
-    showPrompt(ctx, order, id, promptMessage(order, kind));
-    const until = deps.now() + wait;
     const pause =
         deps.sleep ??
         ((ms: number, signal: AbortSignal | undefined) =>
@@ -144,7 +140,7 @@ export async function waitWithPrompt(
         ctx,
         payLine(order),
         async () => {
-            while (awaitingPayment(current) && deps.now() < until) {
+            while (awaitingPayment(current) && still()) {
                 const signal = toolCallSignal();
                 if (signal?.aborted) break;
                 try {
@@ -161,8 +157,41 @@ export async function waitWithPrompt(
         },
         { now: true },
     );
+    return current;
+}
+
+// Shows the pay link as a prompt and looks at the order until it is paid, refused or out of time
+export async function waitWithPrompt(
+    deps: Deps,
+    server: McpServer,
+    ctx: ServerContext,
+    order: AwaitingPayment,
+    claim: string,
+    kind: OrderKind | null,
+): Promise<OrderResult> {
+    const wait = promptWait(order, kind, deps.config.limits.pay_wait, deps.now());
+    extendToolCall(wait + deps.config.limits.tool_budget);
+    const id = promptId(order.orderId);
+    showPrompt(ctx, order, id, promptMessage(order, kind));
+    const until = deps.now() + wait;
+    const current = await lookWhile(deps, ctx, order, claim, () => deps.now() < until);
     await closePrompt(server, ctx, id);
     // What follows the payment gets a whole tool budget of its own
+    extendToolCall(deps.config.limits.tool_budget);
+    return current;
+}
+
+// Watches an order too near its expiry for a prompt, with no prompt, until Payments decides it
+export async function watchOrder(
+    deps: Deps,
+    ctx: ServerContext,
+    order: AwaitingPayment,
+    claim: string,
+    end: number,
+): Promise<OrderResult> {
+    const until = end + decideMs;
+    extendToolCall(Math.max(0, until - deps.now()) + deps.config.limits.tool_budget);
+    const current = await lookWhile(deps, ctx, order, claim, () => deps.now() < until);
     extendToolCall(deps.config.limits.tool_budget);
     return current;
 }
