@@ -452,13 +452,16 @@ describe("bugnet_redeem while the order waits for its payment", () => {
         const { client, deps, payments } = await waiting(startRouter([]));
         const { orderId, claim } = await devOrder(payments, startTerms, { paid: false });
         const giveUp = new AbortController();
-        let stopped = false;
+        let stop = () => {};
+        const stopped = new Promise<void>((resolve) => {
+            stop = resolve;
+        });
         deps.sleep = (_ms, signal) =>
             new Promise((_resolve, reject) => {
                 signal?.addEventListener(
                     "abort",
                     () => {
-                        stopped = true;
+                        stop();
                         reject(signal.reason);
                     },
                     { once: true },
@@ -470,8 +473,9 @@ describe("bugnet_redeem while the order waits for its payment", () => {
             { signal: giveUp.signal },
         );
         await expect(call).rejects.toThrow();
-        await vi.waitFor(() => expect(stopped).toBe(true));
-        await new Promise((r) => setTimeout(r, 20));
+        await stopped;
+        // What the call does after its wait stops runs in promise jobs, all done by the next turn
+        await new Promise((r) => setImmediate(r));
         expect(payments.orders).toEqual([{ orderId, claim }]);
     });
 

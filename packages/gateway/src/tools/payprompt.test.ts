@@ -1235,8 +1235,13 @@ describe("a pay prompt whose call is aborted", () => {
     it("leaves a start to the agent, since a sandbox nobody knows of is waste", async () => {
         const t = setup({ payAt: testNow + 60_000 });
         const step = await t.order("start");
+        let looks = 0;
+        t.hooks.onLook = () => {
+            looks += 1;
+        };
         await t.prompt(step, "bugnet_start");
-        await new Promise((r) => setTimeout(r, 20));
+        // A watcher's first look comes before the call returns, so these are the prompt's own three
+        expect(looks).toBe(3);
         expect(t.watched(step.orderId)).toEqual([]);
     });
 });

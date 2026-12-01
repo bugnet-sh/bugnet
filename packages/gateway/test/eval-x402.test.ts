@@ -487,14 +487,6 @@ describe("approver", () => {
         const child = spawn(process.execPath, [join(root, "eval/agent/approver.mjs")], {
             env: { ...process.env, BUGNET_E2E_MAX_USD: "1.1" },
         });
-        const lines: string[] = [];
-        let buf = "";
-        child.stdout.on("data", (d) => {
-            buf += d;
-            const parts = buf.split("\n");
-            buf = parts.pop() ?? "";
-            lines.push(...parts);
-        });
         const calls: [string, unknown][] = [
             ["mcp__plugin_bugnet_sandbox__bugnet_x402_budget", { confirmPriceUsd: "1.10" }],
             ["mcp__plugin_bugnet-wallet_sandbox__bugnet_x402_budget", { confirmPriceUsd: "1.003" }],
@@ -503,6 +495,21 @@ describe("approver", () => {
             ["mcp__bugnet__bugnet_x402_budget", { confirmPriceUsd: "abc" }],
             ["Bash", { command: "ls" }],
         ];
+        const lines: string[] = [];
+        let buf = "";
+        let enough = () => {};
+        // Settles once every answer is in, or once the approver exits without them
+        const answered = new Promise<void>((resolve) => {
+            enough = resolve;
+        });
+        child.once("exit", () => enough());
+        child.stdout.on("data", (d) => {
+            buf += d;
+            const parts = buf.split("\n");
+            buf = parts.pop() ?? "";
+            lines.push(...parts);
+            if (lines.length > calls.length) enough();
+        });
         const send = (m: unknown) => child.stdin.write(`${JSON.stringify(m)}\n`);
         send({ jsonrpc: "2.0", id: 0, method: "initialize", params: {} });
         calls.forEach(([tool_name, input], i) =>
@@ -513,10 +520,7 @@ describe("approver", () => {
                 params: { name: "approve", arguments: { tool_name, input } },
             }),
         );
-        const until = Date.now() + 10_000;
-        while (lines.length < calls.length + 1 && Date.now() < until) {
-            await new Promise((r) => setTimeout(r, 25));
-        }
+        await answered;
         child.kill();
         const decisions = lines.slice(1).map((l) => {
             const text = (JSON.parse(l) as { result: { content: { text: string }[] } }).result
