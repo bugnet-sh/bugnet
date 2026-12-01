@@ -510,13 +510,21 @@ const rules: Record<string, Rule> = {
 const maxPriceMicros = 1_000_000_000n;
 
 // Built from the new price alone, since a retried start can report one at or below the paid amount
-function priceChangedText(meta: Record<string, string>, what: string): string {
+export function priceChangedText(
+    meta: Record<string, string>,
+    what: string,
+    windowMinutes?: number,
+): string {
     const raw = meta.price_micros ?? "";
     const price = /^\d{1,10}$/.test(raw) && BigInt(raw) <= maxPriceMicros ? BigInt(raw) : null;
     const pkg = meta.package_id ?? "";
     const named = /^[a-z0-9][a-z0-9-]{0,63}$/.test(pkg) ? ` of ${pkg}` : "";
+    const of =
+        windowMinutes !== undefined ? ` of the ${windowMinutes}-minute window${named}` : named;
     const changed =
-        price === null ? "the price changed" : `the price${named} changed to ${usd(price)}`;
+        price === null
+            ? `the price${windowMinutes !== undefined ? of : ""} changed`
+            : `the price${of} changed to ${usd(price)}`;
     const again = what === "extend" ? "bugnet_extend" : "bugnet_quote";
     return `${changed}, so this order is refunded. Call ${again} again for the new price`;
 }

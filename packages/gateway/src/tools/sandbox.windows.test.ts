@@ -9,6 +9,7 @@ import {
 } from "../gen/bugnet/router/v1/router_pb.ts";
 import type { OrderRequest, OrderResult } from "../payments/port.ts";
 import { signQuote, type QuoteClaims } from "../quote.ts";
+import { withClientAddress } from "../request.ts";
 import {
     callTool,
     connectTools,
@@ -461,6 +462,312 @@ describe("bugnet_start with payment windows", () => {
         expect(props.confirmPriceUsd?.description).toBe(
             "The package price you told the user as quoted, or the window's price with " +
                 "minutes, shown in the approval prompt",
+        );
+    });
+});
+
+function withoutKey<T extends object>(o: T, key: string): T {
+    return Object.fromEntries(Object.entries(o).filter(([k]) => k !== key)) as T;
+}
+
+// Payments below the order-minutes release drops minutes from the request and never echoes them
+function withoutMinutes(requirePayment: boolean): TestPayments {
+    const p: TestPayments = testPayments(
+        async (req): Promise<OrderResult> => {
+            return p.dev.order(withoutKey(req, "minutes"));
+        },
+        { requirePayment },
+    );
+    return p;
+}
+
+const echoMissing = (w: number) =>
+    `start: the payment service does not sell ${w}-minute windows yet, so nothing was charged. ` +
+    "Call bugnet_start without minutes for 10 min, then bugnet_extend if the work runs over.";
+const paidMissing = (id: string, w: number) =>
+    `start: order ${id} was paid, but the payment service does not sell ${w}-minute windows ` +
+    "yet, so it starts nothing and its payment is refunded automatically. Do not pay it again. " +
+    "Call bugnet_start without minutes once the user agrees to its price, then bugnet_extend if " +
+    "the work runs over.";
+const unconfirmed =
+    "start: the payment was sent, but Bugnet could not confirm it. Call bugnet_start again with " +
+    "the same arguments and payment in a minute, and do not pay again.";
+
+describe("bugnet_start fails closed when the window is not what Payments holds", () => {
+    it("refuses before any payment step when Payments does not echo the window", async () => {
+        const payments = withoutMinutes(true);
+        const { client, deps, seen } = await setup({ payments });
+        const r = await callTool(client, "bugnet_start", {
+            ...start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        });
+        expect(r.isError).toBe(true);
+        expect(r.text).toBe(echoMissing(60));
+        expect(r.text).not.toMatch(/pay\.|127\.0\.0\.1|x402Version/);
+        expect(r.structured).toEqual({});
+        expect(seen.create).toBeUndefined();
+    });
+
+    it("refuses the x402 path's payment step the same way", async () => {
+        const payments = withoutMinutes(true);
+        const { client, deps } = await setup({ payments, x402: true });
+        const r = await callTool(client, "bugnet_start", {
+            quoteId: signed(deps, {
+                requirements: { ssh: false, preview: false, gpu: false, secrets: true },
+            }),
+            packageId: "small-10m",
+            minutes: 60,
+            confirmPriceUsd: "1.02286",
+            x402: { allowanceUsd: "1.00", services: [testChatLine] },
+        });
+        expect(r.text).toBe(echoMissing(60));
+        expect(r.text).not.toMatch(/x402Version/);
+    });
+
+    it("abandons a paid order that lost its window and starts nothing", async () => {
+        const payments = withoutMinutes(false);
+        const { client, deps, seen } = await setup({ payments });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            { toolUseId: "toolu_window_lost" },
+        );
+        expect(r.isError).toBe(true);
+        expect(r.text).toBe(paidMissing("toolu_window_lost", 60));
+        expect(r.structured).toEqual({
+            message: r.text,
+            orderId: "toolu_window_lost",
+            refusal: "abandoned",
+        });
+        expect(payments.abandoned).toEqual([
+            { orderId: "toolu_window_lost", reason: "window_not_held" },
+        ]);
+        expect(seen.create).toBeUndefined();
+    });
+
+    it("checks the paid answer behind a pay prompt too", async () => {
+        const p: TestPayments = testPayments(
+            async (req): Promise<OrderResult> => {
+                if ("kind" in req && req.kind !== undefined) return p.dev.order(req);
+                // Payments rolled back while the user paid, so the paid answer has no window
+                if (req.orderId !== undefined) p.dev.pay(req.orderId);
+                const r = await p.dev.order(req);
+                if (r.status !== "paid") return r;
+                return withoutKey(r, "minutes");
+            },
+            { requirePayment: true },
+        );
+        const { client, deps, seen } = await setup({ payments: p });
+        const r = await withClientAddress(
+            "198.51.100.9",
+            () =>
+                callTool(
+                    client,
+                    "bugnet_start",
+                    start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+                ),
+            true,
+        );
+        const id = p.orders.find((o) => o.orderId !== undefined)?.orderId ?? "";
+        expect(r.isError).toBe(true);
+        expect(r.text).toBe(paidMissing(id, 60));
+        expect(p.abandoned).toEqual([{ orderId: id, reason: "window_not_held" }]);
+        expect(seen.create).toBeUndefined();
+    });
+
+    it("starts a window whose payment step and paid answer both hold it", async () => {
+        const payments = testPayments(undefined, { requirePayment: true });
+        const { client, deps, seen } = await setup({ payments });
+        const step = await callTool<{ orderId: string; claim: string }>(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        );
+        expect(step.isError).toBe(true);
+        expect(step.text).toMatch(/Payment required for order/);
+        payments.dev.pay(step.structured.orderId);
+        const r = await callTool(client, "bugnet_redeem", {
+            orderId: step.structured.orderId,
+            claim: step.structured.claim,
+            quoteId: signed(deps),
+        });
+        expect(r.isError).toBe(false);
+        expect(tokenClaims(seen.create?.orderToken ?? "").minutes).toBe(60);
+    });
+
+    it.each([
+        ["windows off", { toml: "" }],
+        [
+            "no server for the window",
+            {
+                price: (req: PricePackageRequest) =>
+                    req.minutes === 0
+                        ? packageOption(req.packageId, 50_000n)
+                        : packageOption(req.packageId, 0n, {
+                              available: false,
+                              unavailableReason: "exceeds_lifetime",
+                              maxWindowMinutes: 40,
+                          }),
+            },
+        ],
+        [
+            "an old router",
+            { price: (req: PricePackageRequest) => packageOption(req.packageId, 50_000n) },
+        ],
+        [
+            "a window the router calls invalid",
+            {
+                impl: {
+                    pricePackage: (req: PricePackageRequest) => {
+                        if (req.minutes > 0)
+                            throw routerError(Code.InvalidArgument, "WINDOW_INVALID");
+                        return { option: packageOption(req.packageId, 50_000n) };
+                    },
+                },
+            },
+        ],
+    ])("never says nothing was charged with a payment carried, on %s", async (_n, o) => {
+        const { client, deps, payments } = await setup(o);
+        const r = await callTool(client, "bugnet_start", {
+            ...start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            payment: { x402Version: 2 },
+        });
+        expect(r.text).toBe(unconfirmed);
+        expect(payments.orders).toEqual([]);
+    });
+
+    it("never says nothing was charged when a carried payment meets a missing echo", async () => {
+        const { client, deps } = await setup({ payments: withoutMinutes(true) });
+        const r = await callTool(client, "bugnet_start", {
+            ...start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            payment: { x402Version: 2 },
+        });
+        expect(r.text).not.toMatch(/nothing was charged/);
+    });
+});
+
+describe("bugnet_start and the router's window answers", () => {
+    it("words PricePackage's WINDOW_INVALID plainly", async () => {
+        const { client, deps, payments } = await setup({
+            impl: {
+                pricePackage: (req) => {
+                    if (req.minutes > 0) throw routerError(Code.InvalidArgument, "WINDOW_INVALID");
+                    return { option: packageOption(req.packageId, 50_000n) };
+                },
+            },
+        });
+        const r = await callTool(client, "bugnet_start", start(deps, { minutes: 60 }));
+        expect(r.text).toBe(
+            "start: small-10m sells no 60-minute window, so nothing was charged. Call " +
+                "bugnet_start without minutes for 10 min, then bugnet_extend if the work runs over.",
+        );
+        expect(payments.orders).toEqual([]);
+    });
+
+    it("never takes a window price of 0 as a price", async () => {
+        const free = (req: PricePackageRequest) =>
+            req.minutes === 0
+                ? packageOption(req.packageId, 50_000n)
+                : packageOption(req.packageId, 0n, { minutes: req.minutes });
+        const { client, deps, payments } = await setup({ price: free });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0" }),
+        );
+        expect(r.text).toBe(notYet(60));
+        expect(payments.orders).toEqual([]);
+    });
+
+    const createRefused = (reason: string, code: Code, meta: Record<string, string>) => ({
+        createPlacement: () => {
+            throw routerError(code, reason, { metadata: meta });
+        },
+    });
+
+    it.each([
+        ["EXCEEDS_LIFETIME", Code.FailedPrecondition],
+        ["WINDOW_INVALID", Code.InvalidArgument],
+    ])("says a window the router refused at start is refunded, on %s", async (reason, code) => {
+        const { client, deps, payments } = await setup({
+            impl: createRefused(reason, code, { minutes: "60", max_window_minutes: "40" }),
+        });
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+            { toolUseId: "toolu_refused_window" },
+        );
+        expect(r.isError).toBe(true);
+        expect(r.text).toBe(
+            "start: the 60-minute window of order toolu_refused_window could not start, so its " +
+                "payment is refunded automatically. Do not pay it again. The longest window now " +
+                "is 40 min, so call bugnet_start with minutes 40 or less once the user agrees to " +
+                "its price.",
+        );
+        expect(r.structured).toEqual({
+            message: r.text,
+            orderId: "toolu_refused_window",
+            refusal: "abandoned",
+            maxWindowMinutes: 40,
+        });
+        // The router recorded it failed and refunds it, so nothing is abandoned on top
+        expect(payments.abandoned).toEqual([]);
+    });
+
+    it("says the same on bugnet_redeem, and when no window is free", async () => {
+        const payments = testPayments(undefined, { requirePayment: true });
+        const { client, deps } = await setup({
+            payments,
+            impl: createRefused("EXCEEDS_LIFETIME", Code.FailedPrecondition, {
+                minutes: "60",
+                max_window_minutes: "0",
+            }),
+        });
+        const step = await callTool<{ orderId: string; claim: string }>(
+            client,
+            "bugnet_start",
+            start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        );
+        const id = step.structured.orderId;
+        payments.dev.pay(id);
+        const r = await callTool(client, "bugnet_redeem", {
+            orderId: id,
+            claim: step.structured.claim,
+            quoteId: signed(deps),
+        });
+        expect(r.text).toBe(
+            `start: the 60-minute window of order ${id} could not start, so its payment is ` +
+                "refunded automatically. Do not pay it again. No server can take a longer window " +
+                "now, so call bugnet_start without minutes once the user agrees to its price, " +
+                "then bugnet_extend if the work runs over.",
+        );
+        expect(r.structured).toEqual({ message: r.text, orderId: id, refusal: "abandoned" });
+    });
+
+    it("names the window when its price changed, and only for a window", async () => {
+        const meta = { price_micros: "25000", package_id: "small-10m", minutes: "60" };
+        const changed = createRefused("PRICE_CHANGED", Code.FailedPrecondition, meta);
+        const win = await setup({ impl: changed });
+        const r = await callTool(
+            win.client,
+            "bugnet_start",
+            start(win.deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
+        );
+        expect(r.text).toBe(
+            "start: the price of the 60-minute window of small-10m changed to $0.025, so this " +
+                "order is refunded. Call bugnet_quote again for the new price.",
+        );
+        const plain = await setup({
+            impl: createRefused("PRICE_CHANGED", Code.FailedPrecondition, {
+                ...meta,
+                minutes: "10",
+            }),
+        });
+        const p = await callTool(plain.client, "bugnet_start", start(plain.deps));
+        expect(p.text).toBe(
+            "start: the price of small-10m changed to $0.025, so this order is refunded. Call " +
+                "bugnet_quote again for the new price.",
         );
     });
 });

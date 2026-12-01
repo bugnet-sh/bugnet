@@ -184,6 +184,8 @@ export interface RedeemOptions {
     // Waits for an unpaid order to be paid, which a call that held a pay prompt has done
     wait: boolean;
     prompt?: PaymentStepContext["prompt"];
+    // The window a bugnet_start call ordered, which the paid answer must hold
+    minutes?: number;
 }
 
 // Finishes an order by its claim, for bugnet_redeem and for a bugnet_start that showed a pay prompt
@@ -290,6 +292,7 @@ export async function redeemOrder(
                     claim,
                     ...(quoteId ? { quoteId } : {}),
                 }),
+                minutes: opts.minutes,
             });
         }
         if (handle === undefined) {

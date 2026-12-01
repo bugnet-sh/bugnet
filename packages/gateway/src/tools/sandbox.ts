@@ -108,6 +108,15 @@ import {
 } from "./session.ts";
 import { describeSize, limitQuotes, quoted, unavailableWords } from "./quote.ts";
 import { fetchAfterStart, sentence, sourceView, unplacedNote, type SourceView } from "./source.ts";
+import {
+    paidWithoutWindow,
+    windowInvalid,
+    windowNotHeld,
+    windowNotOpen,
+    windowPriceChanged,
+    windowRefusedAtStart,
+    windowsOff,
+} from "./windows.ts";
 
 export { describeSize } from "./quote.ts";
 
@@ -231,7 +240,8 @@ function startInput(x402: boolean, windows: boolean) {
                     windows
                         ? "The package price you told the user as quoted, or the window's price " +
                               "with minutes, shown in the approval prompt"
-                        : "The package price you told the user as quoted, shown in the approval prompt",
+                        : "The package price you told the user as quoted, shown in the approval " +
+                              "prompt",
                 ),
             // With windows off a longer ask is refused, so the model reads nothing about it
             minutes: windows
@@ -392,14 +402,6 @@ async function priceForStart(
     return option;
 }
 
-function windowNotOpen(minutes: number, own: number): GatewayError {
-    return new GatewayError(
-        "invalid",
-        `start: one payment for ${minutes} min is not available yet, so nothing was charged. Call ` +
-            `bugnet_start without minutes for ${own} min, then bugnet_extend if the work runs over`,
-    );
-}
-
 // The start's paid minutes, the package's own unless a longer window is asked for and sold
 async function priceWindow(
     deps: Deps,
@@ -407,20 +409,24 @@ async function priceWindow(
     minutes: number | undefined,
     claims: QuoteClaims,
     timeoutMs: () => number,
+    lost: GatewayError | null,
 ): Promise<QuotedPackage> {
     if (minutes === undefined || minutes <= own.minutes) return own;
-    if (!deps.config.payments.windows) {
-        throw new GatewayError(
-            "invalid",
-            `start: this server sells ${own.minutes} min per payment now, so nothing was ` +
-                "charged. Call bugnet_start without minutes, then bugnet_extend if the work runs over",
-        );
-    }
-    if (own.minutes <= 0) throw windowNotOpen(minutes, own.minutes);
+    if (!deps.config.payments.windows) throw lost ?? windowsOff(own.minutes);
+    if (own.minutes <= 0) throw lost ?? windowNotOpen(minutes, own.minutes);
     const paid = Math.ceil(minutes / own.minutes) * own.minutes;
-    const o = await priceForStart(deps, own.id, claims, timeoutMs, paid);
+    let o: PackageOption;
+    try {
+        o = await priceForStart(deps, own.id, claims, timeoutMs, paid);
+    } catch (e) {
+        if (e instanceof ConnectError && errorReason(e) === "WINDOW_INVALID") {
+            throw lost ?? windowInvalid(own.id, paid, own.minutes);
+        }
+        // A carried payment may already be settled, so a refusal never says nothing was charged
+        throw e instanceof GatewayError ? (lost ?? e) : e;
+    }
     // A router from before windows ignores minutes and prices the package's own
-    if (o.minutes !== paid) throw windowNotOpen(paid, own.minutes);
+    if (o.minutes !== paid || o.priceMicros <= 0n) throw lost ?? windowNotOpen(paid, own.minutes);
     return { ...own, minutes: paid, priceMicros: Number(o.priceMicros) };
 }
 
@@ -652,6 +658,8 @@ function startX402Part(
 
 export interface StartPaidOptions {
     retry: string | null;
+    // The window this call ordered, which the paid answer must hold
+    minutes?: number | undefined;
 }
 
 // Starts the sandbox a paid order pays for, and waits for it to come up
@@ -663,6 +671,13 @@ export async function startPaid(
     budget: Budget,
     opts: StartPaidOptions,
 ): Promise<CallToolResult> {
+    if (opts.minutes !== undefined && order.minutes !== opts.minutes) {
+        // A Payments that dropped the window signed a token for the package's own minutes
+        await deps.payments
+            .abandon(order.orderId, "window_not_held", budget.lastSignal(10_000))
+            .catch((x) => deps.log.error("abandon failed", { err: String(x) }));
+        throw paidWithoutWindow(order.orderId, opts.minutes);
+    }
     let created;
     try {
         created = await deps.router.createPlacement(
@@ -674,6 +689,8 @@ export async function startPaid(
             { timeoutMs: Math.max(budget.left(), placeReserveMs) },
         );
     } catch (e) {
+        const refused = windowRefusedAtStart(e, order) ?? windowPriceChanged(e, order);
+        if (refused) throw refused;
         const err = fromRouter(e, "start");
         // Only these codes mean the router recorded nothing, so Payments refunds it
         const outright =
@@ -820,6 +837,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                 let plan: StartPlan | null = null;
                 // The window this call orders, with the package's own minutes it rounds from
                 let windowed: { minutes: number; own: number } | null = null;
+                let lost: GatewayError | null = null;
                 if (retried) {
                     // The order holds its own terms, so the price is not asked again
                     request = {
@@ -828,7 +846,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                     };
                 } else {
                     // A carried payment may be a resend of one Payments already settled
-                    const lost =
+                    lost =
                         payment !== undefined
                             ? paymentUnconfirmed(
                                   "start",
@@ -841,7 +859,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                     const own = quoted(
                         await priceForStart(deps, args.packageId, claims, timeoutMs),
                     );
-                    const pkg = await priceWindow(deps, own, args.minutes, claims, timeoutMs);
+                    const pkg = await priceWindow(deps, own, args.minutes, claims, timeoutMs, lost);
                     if (pkg !== own) windowed = { minutes: pkg.minutes, own: own.minutes };
                     const label = (id: string) =>
                         windowed ? `${id} for ${windowed.minutes} min` : id;
@@ -916,6 +934,15 @@ export const registerSandboxTools: Register = (server, deps) => {
                         ...(key ? { idempotencyKey: key } : {}),
                     });
                 }
+                // Payments echoes a window it holds, so a step without it would sell less time
+                if (
+                    windowed &&
+                    order.status === "payment_required" &&
+                    order.minutes !== windowed.minutes
+                ) {
+                    throw lost ?? windowNotHeld(windowed.minutes, windowed.own);
+                }
+                const ordered = windowed ? { minutes: windowed.minutes } : {};
                 if (order.status === "payment_required") {
                     // A client that shows a pushed URL prompt gets the link at once, and the call waits
                     const held = order.claim ?? args.claim;
@@ -931,7 +958,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                             deps,
                             ctx,
                             { orderId: id, claim: held, quoteId: args.quoteId },
-                            { wait: false, prompt: "shown" },
+                            { wait: false, prompt: "shown", ...ordered },
                         );
                     }
                     return paymentRequiredResult(order, {
@@ -995,7 +1022,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                     : payment !== undefined
                       ? retryCall("bugnet_start", order.orderId, { payment: true })
                       : null;
-                return await startPaid(deps, ctx, claims, order, budget, { retry });
+                return await startPaid(deps, ctx, claims, order, budget, { retry, ...ordered });
             } catch (e) {
                 return failure(e, "start");
             }
