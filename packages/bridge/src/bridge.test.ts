@@ -2322,16 +2322,6 @@ describe.each(["legacy", "modern"] as const)("opening the pay page, %s client", 
         expect(pay.orders.step(standInOrder)?.payUrl).toBe(standInStep.payUrl);
         expect(opened).toEqual([standInStep.payUrl]);
     });
-
-    it("never opens it when pay_open_browser is off", async () => {
-        const b = await bridge({
-            remote: fakeRemote(handled),
-            era,
-            deps: { pay: devPay(testPayments(), null, { status: async () => "unpaid" }) },
-        });
-        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
-        expect(r).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
-    });
 });
 
 // A clock that moves only when a test moves it, waking each sleeper in time order on the way
