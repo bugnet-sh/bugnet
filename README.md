@@ -144,7 +144,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 ```json
 {
     "mcpServers": {
-        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -180,7 +180,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 ```json
 {
     "servers": {
-        "bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -190,7 +190,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 To pay from the [`pay`](https://pay.sh) wallet on this computer, add the bridge:
 
 ```sh
-codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.2
+codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.3
 ```
 
 Then give it more time in `~/.codex/config.toml`, since a paid call waits while you approve the payment and the first start downloads the bridge:
@@ -198,7 +198,7 @@ Then give it more time in `~/.codex/config.toml`, since a paid call waits while 
 ```toml
 [mcp_servers.bugnet]
 command = "npx"
-args = ["-y", "@bugnet/mcp@0.1.2"]
+args = ["-y", "@bugnet/mcp@0.1.3"]
 startup_timeout_sec = 30
 tool_timeout_sec = 400
 ```
@@ -242,7 +242,7 @@ entry in the file that Cascade's **Open MCP config file** opens.
 | URL       | `https://mcp.bugnet.sh/mcp`                    |
 | Transport | Streamable HTTP                                |
 | Sign-in   | None, no headers and no API key                |
-| Stdio     | `npx -y @bugnet/mcp@0.1.2`, needs Node 20.19.3 |
+| Stdio     | `npx -y @bugnet/mcp@0.1.3`, needs Node 20.19.3 |
 
 Most clients take one of these two shapes. The second runs the [bridge](#the-bridge-npx-bugnetmcp).
 
@@ -257,7 +257,7 @@ Most clients take one of these two shapes. The second runs the [bridge](#the-bri
 ```json
 {
     "mcpServers": {
-        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -281,11 +281,11 @@ or newer.
 
 | Client      | Setup                                                                                  |
 | ----------- | -------------------------------------------------------------------------------------- |
-| Claude Code | `claude mcp add --scope user --transport stdio bugnet -- npx -y @bugnet/mcp@0.1.2`     |
-| Codex CLI   | `codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.2`                                     |
-| Cursor      | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }`                  |
-| Devin       | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }`                  |
-| VS Code     | `"bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }` |
+| Claude Code | `claude mcp add --scope user --transport stdio bugnet -- npx -y @bugnet/mcp@0.1.3`     |
+| Codex CLI   | `codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.3`                                     |
+| Cursor      | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }`                  |
+| Devin       | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }`                  |
+| VS Code     | `"bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }` |
 
 The bridge reads `~/.config/bugnet/mcp.toml` if it exists, or the file `--config` names.
 `--gateway URL` points it at another server. The settings file holds no secrets. Every setting
