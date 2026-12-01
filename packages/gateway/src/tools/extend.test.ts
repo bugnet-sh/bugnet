@@ -86,6 +86,7 @@ const checked: RouterImpl = {
 };
 
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
 });
 
@@ -297,6 +298,7 @@ describe("bugnet_extend", () => {
 
     it("ends a stalled extension inside its plan and names the paid order", async () => {
         let calls = 0;
+        let deadlineMs: number | undefined;
         const payments = testPayments();
         const deps = testDeps({
             payments,
@@ -304,6 +306,7 @@ describe("bugnet_extend", () => {
                 ...checked,
                 extendPlacement: async (_req, ctx) => {
                     calls += 1;
+                    deadlineMs = ctx.timeoutMs();
                     await new Promise((r) => ctx.signal.addEventListener("abort", r));
                     throw routerError(Code.DeadlineExceeded);
                 },
@@ -316,9 +319,10 @@ describe("bugnet_extend", () => {
             return order(req, signal);
         };
         const client = await connectTools(deps);
-        const started = Date.now();
         const r = await callTool(client, "bugnet_extend", args(), { toolUseId: "toolu_s" });
-        expect(Date.now() - started).toBeLessThan(3_000);
+        // The stalled call ends at its deadline, which is what the 40 s plan had left after 38.5 s
+        expect(deadlineMs).toBeGreaterThan(0);
+        expect(deadlineMs).toBeLessThanOrEqual(1_500);
         expect(calls).toBe(1);
         expect(r.isError).toBe(true);
         expect(r.text).toBe(
@@ -469,6 +473,7 @@ describe("bugnet_extend", () => {
     });
 
     it("sleeps between retries but never after the last one", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], fakeNodeBuiltins: true });
         let calls = 0;
         const { client } = await connect({
             ...checked,
@@ -477,14 +482,24 @@ describe("bugnet_extend", () => {
                 throw routerError(Code.Unavailable);
             },
         });
-        const started = performance.now();
-        const r = await callTool(client, "bugnet_extend", args());
-        const took = performance.now() - started;
+        let answered = false;
+        const call = callTool(client, "bugnet_extend", args()).finally(() => {
+            answered = true;
+        });
+        await vi.advanceTimersByTimeAsync(999);
+        expect(calls).toBe(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(calls).toBe(2);
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(calls).toBe(2);
+        await vi.advanceTimersByTimeAsync(1);
         expect(calls).toBe(3);
-        expect(took).toBeGreaterThanOrEqual(2_900);
-        expect(took).toBeLessThan(4_500);
+        // No sleep follows the last try, so the answer comes with no more time passing
+        await vi.advanceTimersByTimeAsync(0);
+        expect(answered).toBe(true);
+        const r = await call;
         expect(r.text).toMatch(/^extend: the sandbox service did not confirm the extension/);
-    }, 10_000);
+    });
 
     it("extends a paid order from its stored terms without checking the price", async () => {
         let checks = 0;
@@ -679,12 +694,14 @@ describe("bugnet_extend", () => {
     // Skew numbers as in the stalled and unsent extension tests above
     it("names the claim when a stalled paid extension may still apply", async () => {
         let calls = 0;
+        let deadlineMs: number | undefined;
         const payments = testPayments(undefined, { requirePayment: true });
         const deps = testDeps({
             payments,
             router: fakeRouter({
                 extendPlacement: async (_req, ctx) => {
                     calls += 1;
+                    deadlineMs = ctx.timeoutMs();
                     await new Promise((r) => ctx.signal.addEventListener("abort", r));
                     throw routerError(Code.DeadlineExceeded);
                 },
@@ -698,9 +715,10 @@ describe("bugnet_extend", () => {
             return order(req, signal);
         };
         const client = await connectTools(deps);
-        const started = Date.now();
         const stalled = await callTool(client, "bugnet_extend", { ...args(), orderId, claim });
-        expect(Date.now() - started).toBeLessThan(3_000);
+        // The stalled call ends at its deadline, which is what the 40 s plan had left after 38.5 s
+        expect(deadlineMs).toBeGreaterThan(0);
+        expect(deadlineMs).toBeLessThanOrEqual(1_500);
         expect(calls).toBe(1);
         expect(stalled.isError).toBe(true);
         expect(stalled.text).toBe(
