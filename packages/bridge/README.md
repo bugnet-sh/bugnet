@@ -21,6 +21,10 @@ Most people do not. Every client that speaks Streamable HTTP can use
 Use the bridge when you want one of these:
 
 - **Paying from the `pay` wallet on your computer.** When a paid call needs a payment, the bridge has [`pay`](https://pay.sh) pay it after you approve with Touch ID, then finishes the order. It pays only links on `pay.bugnet.sh`, on Solana mainnet, up to the price you approved. When pay does not pay, the bridge shows you the order's pay link instead.
+- **Paying with no prompt, within a budget.** With a local wallet key and `autopay = true`, the
+  bridge pays a sandbox's start, its extensions and its paid API allowance by itself, and adds
+  time before the deadline while the agent still works, up to the budget you set. See
+  [Autopay](#autopay).
 - **To add secrets from your machine.** The bridge adds the tool `bugnet_secret_from_env`, which
   reads a token from an environment variable, a `.env` file or the macOS keychain, and seals it
   before it leaves your computer.
@@ -183,7 +187,7 @@ shell.
 
 Instead of `pay`, the bridge can sign Bugnet orders itself from a Solana key, with no wallet prompt
 and no Touch ID. Your client still asks you before each paid call, as it does for any tool that
-costs money. It takes the key one of three ways, simplest first:
+costs money, unless you turn on [autopay](#autopay). It takes the key one of three ways, simplest first:
 
 1. **The key in your project's `.env`.** Add a line such as `BUGNET_WALLET_KEY=<key>` to the
    `.env` in the folder the bridge runs in (the project folder, for a client that starts it
@@ -281,6 +285,78 @@ and the `key` commands).
 Starting in `/`, in your home folder or above it is fine. This does not apply to the project
 `.env` that `wallet_env` names. Keep a small balance: any process running as you can read the
 wallet file, and the agent can read a project `.env`.
+
+### Autopay
+
+With the key signer on, you can let the bridge pay without asking, within a budget per task. A
+task is one sandbox: its start (with the minutes it bought), its extensions and its x402
+allowances. Add to `~/.config/bugnet/mcp.toml`, beside `pay_signer = "key"` and `wallet_env`:
+
+```toml
+autopay = true      # pay starts, extensions and x402 allowances with no approval click
+task_usd = 5        # most one task may spend, default 5, at most 100
+task_hours = 4      # most paid time one task may keep a sandbox, default 4, at most 24
+```
+
+| Setting      | Default | Range                    | What it does                                                           |
+| ------------ | ------- | ------------------------ | ---------------------------------------------------------------------- |
+| `autopay`    | `false` | `true` only with the key | Pays with no approval prompt and extends sandboxes before the deadline |
+| `task_usd`   | `5`     | above 0, at most 100     | Dollars one sandbox may spend in all, start, time and allowances       |
+| `task_hours` | `4`     | above 0, at most 24      | Paid time one sandbox may have in all, start window and extensions     |
+
+`autopay = true` without `pay_signer = "key"` is an error, and like the other key settings these
+are read only from that file. With autopay on, `max_payment_usd` is `task_usd` (at most 20) unless
+you set it, and `daily_usd` still holds across all bridges. Before each payment the bridge checks
+the task's dollars and paid time, then the per-payment and daily caps, and pays at most the
+amount the order asks. It keeps each task's spend in `~/.config/bugnet/tasks/`, named by a hash of
+the sandbox's handle, so restarting the bridge does not reset a task's budget. Each payment is in
+the daily spend ledger too.
+
+The bridge drops the approval flag from `bugnet_start`, `bugnet_extend` and
+`bugnet_x402_budget`, so your client treats them as ordinary tools. Claude Code then asks for
+them as for any MCP tool, until you allow them. Add the three to `permissions.allow` in
+`~/.claude/settings.json`, with your server's name in the middle (`bugnet` for the `claude mcp add`
+line above, `plugin_bugnet-wallet_sandbox` for the wallet plugin):
+
+```json
+{
+    "permissions": {
+        "allow": [
+            "mcp__bugnet__bugnet_start",
+            "mcp__bugnet__bugnet_extend",
+            "mcp__bugnet__bugnet_x402_budget"
+        ]
+    }
+}
+```
+
+**Adding time by itself.** For every sandbox this bridge started while autopay is on, it looks 3
+minutes before the deadline. It adds one extension, the `-more` package and price that
+`bugnet_status` lists, paid with the key, when all of these hold:
+
+- the sandbox is running, and the agent has not called `bugnet_stop` on it
+- a tool call named the sandbox in the last 20 minutes
+- the task's `task_usd` and `task_hours`, `max_payment_usd` and `daily_usd` allow one more.
+
+Then it looks again 3 minutes before the new deadline. The next tool result that names the
+sandbox carries a line such as
+`Autopay extended this sandbox by 10 min for $0.003355 (task: $0.0234 of $5 spent).` It stops for
+good at `bugnet_stop`, at a cap, when the sandbox has reached the longest time it can run, or when
+a payment fails, and says why on that next result and in the log. A sandbox nobody used for 20
+minutes is not extended, so it ends at its deadline unless the agent uses it before then. The
+bridge does not tell whether a command is still running in the sandbox, so a long job counts as
+use only while the agent follows it with `bugnet_job`. After a restart the bridge no longer
+extends the sandboxes it started before.
+
+**When a cap is reached.** The bridge pays nothing and answers plainly: which cap, what the task
+or the day has spent, when the sandbox ends, and the setting to raise in
+`~/.config/bugnet/mcp.toml` (then restart the bridge). The order stays open on its pay link, which
+the answer gives as `Pay $X USDC here: <link>`, so you may still pay that one order by hand.
+
+**Warning.** Autopay spends with no one watching. An agent misled by a prompt injection, for
+example in a file or web page it reads, could spend up to `task_usd` on each sandbox it starts and
+up to `daily_usd` a day, on sandbox time and on x402 allowances it then sends to sellers. Keep
+`task_usd` and `daily_usd` low and keep only a small balance in the wallet.
 
 ## Secrets from your machine
 
