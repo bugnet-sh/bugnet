@@ -252,6 +252,13 @@ export class Autopay {
         }
     }
 
+    // The agent asked to stop the sandbox, which counts once the call is sent and never as use
+    stopping(handle: unknown): void {
+        if (!isHandle(handle)) return;
+        const t = this.tracked.get(handle);
+        if (t && !t.stopped) this.stop(handle, t, { code: "stop" });
+    }
+
     observe(tool: string, args: Record<string, unknown>, result: RemoteResult): void {
         if (isInputRequiredResult(result)) return;
         const r = result as CallToolResult;
@@ -262,11 +269,7 @@ export class Autopay {
               ? sc.handle
               : null;
         if (handle === null) return;
-        if (tool === "bugnet_stop") {
-            const t = this.tracked.get(handle);
-            if (t && !t.stopped) this.stop(handle, t, { code: "stop" });
-            return;
-        }
+        if (tool === "bugnet_stop") return this.stopping(handle);
         const deadline = typeof sc?.deadline === "string" ? Date.parse(sc.deadline) : NaN;
         if (r.isError || !Number.isFinite(deadline)) return;
         this.deadlines.set(handle, deadline);
@@ -701,7 +704,6 @@ export class Autopay {
             };
             return this.stop(handle, t, { code: "payment", why });
         }
-        if (t.stopped) return;
         const paidAsk = { micros: step.amountMicros, minutes: o.ask.minutes };
         const gate = await this.reserve(o.task, step.orderId, paidAsk, o.floor);
         if (gate.kind === "cap") return this.stop(handle, t, { code: "cap", hit: gate.hit });
@@ -711,6 +713,11 @@ export class Autopay {
                 outcome: { kind: "unavailable", reason: gate.reason },
             };
             return this.stop(handle, t, { code: "payment", why });
+        }
+        // A stop sent while the order was held means nothing is paid, and the hold goes back
+        if (t.stopped) {
+            await this.deps.tasks.settle(step.orderId, false).catch(() => {});
+            return;
         }
         const { orders } = pay;
         orders.see(orderKey("bugnet_extend", args), step);

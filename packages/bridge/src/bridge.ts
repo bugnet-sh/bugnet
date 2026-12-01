@@ -841,7 +841,9 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (!auto) return dispatch(req, ctx);
         // Any call naming a sandbox counts as using it, and carries what autopay did to it since
         const handle = (req.params.arguments as { handle?: unknown } | undefined)?.handle;
-        auto.touch(handle);
+        // A stop counts before it is sent, whatever the gateway answers, and is never a use
+        if (req.params.name === "bugnet_stop") auto.stopping(handle);
+        else auto.touch(handle);
         const result = await dispatch(req, ctx);
         if (isInputRequiredResult(result)) return result;
         return withNotes(result, auto.takeNotes(handle));
