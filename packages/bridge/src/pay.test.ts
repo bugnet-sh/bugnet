@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -428,6 +429,46 @@ describe("PayCli", () => {
         expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
         expect(r.lines.map((l) => JSON.parse(l).msg)).toContain("pay not retried, too little time");
     });
+
+    it("ends the retry at the first attempt's end, not a fresh wait after it", async () => {
+        // The clock jumps 55 s once pay first starts and 60 s more once the retry's pay starts
+        const record = join(dir, "retry-clock");
+        const started = () => {
+            try {
+                return readFileSync(`${record}.starts`, "utf8").split("\n").filter(Boolean).length;
+            } catch {
+                return 0;
+            }
+        };
+        const now = () => {
+            const n = started();
+            return Date.now() + (n >= 1 ? 55_000 : 0) + (n >= 2 ? 60_000 : 0);
+        };
+        const env = {
+            BUGNET_FAKE_PAY_RECORD: record,
+            BUGNET_FAKE_PAY_NETWORK_BUG: "1",
+            BUGNET_FAKE_PAY_RETRY_DELAY_MS: "12000",
+        };
+        const begun = Date.now();
+        const r = await run(env, { now }, 120_000);
+        expect(started()).toBe(2);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
+        expect(Date.now() - begun).toBeLessThan(10_000);
+    }, 30_000);
+
+    it.each([
+        ["connecting", "BUGNET_FAKE_PAY_BOOT_DELAY_MS"],
+        ["listing its tools", "BUGNET_FAKE_PAY_LIST_DELAY_MS"],
+    ])(
+        "bounds pay's start-up by the time left while %s",
+        async (_n, slow) => {
+            const begun = Date.now();
+            const r = await run({ [slow]: "6000" }, {}, 1_000);
+            expect(r.outcome).toEqual({ kind: "unavailable", reason: "start" });
+            expect(Date.now() - begun).toBeLessThan(4_000);
+        },
+        30_000,
+    );
 
     it("waits no longer than the order's life allows when the call says so", async () => {
         const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, {}, 300);
