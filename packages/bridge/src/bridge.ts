@@ -43,6 +43,7 @@ import {
 import type { Log } from "./log.ts";
 import { notPaidLine, type NotPaid } from "./notpaid.ts";
 import {
+    notSpent,
     orderKey,
     readUnsure,
     recordPay,
@@ -247,9 +248,6 @@ function progressFor(ctx: ServerContext): {
     };
     return { note, relay: token === undefined ? undefined : (p) => note(p.message ?? "") };
 }
-
-// A wrong claim or other terms say nothing about the order, which may be paid and still redeemable
-const notSpent: ReadonlySet<string> = new Set(["claim_mismatch", "terms_mismatch"]);
 
 // Returns the result of the call that redeemed a paid order, dropping the order when it is spent
 function settle(

@@ -12,6 +12,7 @@ import { handleTag, type Log } from "./log.ts";
 import { notPaidLine, type NotPaid } from "./notpaid.ts";
 import {
     afterPaymentText,
+    notSpent,
     orderKey,
     readUnsure,
     recordPay,
@@ -79,6 +80,8 @@ export interface AutopayDeps {
     log: Log;
     now: () => number;
     timers?: Timers;
+    // The signal that ends one gateway call after ms, replaced in tests to see the waits
+    callSignal?: (name: string, ms: number) => AbortSignal;
 }
 
 export type CapName = "task_usd" | "task_hours" | "max_payment_usd" | "daily_usd";
@@ -225,13 +228,14 @@ type Stop =
     | { code: "stop" }
     | { code: "not_running"; state: string }
     | { code: "cap"; hit: CapHit }
-    | { code: "lifetime" }
+    | { code: "lifetime"; step?: PaymentStep }
     | { code: "payment"; why: NotPaid }
     | { code: "unconfirmed"; step: PaymentStep; detail: string }
     | { code: "unsure"; step: PaymentStep }
     | { code: "review"; step: PaymentStep }
     | { code: "gone"; text: string }
-    | { code: "ended"; step: PaymentStep };
+    | { code: "ended"; step: PaymentStep }
+    | { code: "refunded"; step: PaymentStep; detail: string };
 
 // Ends auto-extend for this deadline only, never for good
 type Park =
@@ -641,7 +645,8 @@ export class Autopay {
                 line =
                     `${head}: it has reached the longest time a sandbox can run.` +
                     this.endsAt(t) +
-                    " Download what you need before then.";
+                    " Download what you need before then." +
+                    (why.step ? spentOrderText(why.step) : "");
                 break;
             case "payment":
                 line = `${head}. ${notPaidLine(why.why)}${this.endsAt(t)}`;
@@ -664,6 +669,11 @@ export class Autopay {
                 line =
                     `${head}: it paid order ${why.step.orderId} for more time, but the sandbox ` +
                     `ended first.${spentOrderText(why.step)}`;
+                break;
+            case "refunded":
+                line =
+                    `${head}: it paid order ${why.step.orderId} for more time, but Bugnet did not ` +
+                    `apply it (${why.detail}).${spentOrderText(why.step)}`;
                 break;
             case "unconfirmed":
                 line =
@@ -726,9 +736,10 @@ export class Autopay {
         args: Record<string, unknown>,
         ms: number,
     ): Promise<CallToolResult> {
+        const signal = this.deps.callSignal?.(name, ms) ?? AbortSignal.timeout(ms);
         const r: RemoteResult = await this.deps.remote.callTool(
             { name, arguments: args },
-            { signal: AbortSignal.timeout(ms) },
+            { signal },
         );
         if (isInputRequiredResult(r)) throw new Error("input required");
         return r as CallToolResult;
@@ -898,18 +909,44 @@ export class Autopay {
             orders.drop(step.orderId);
             return this.extended(handle, t, again, paidAsk);
         }
-        const refusal = (again?.structuredContent as { refusal?: unknown } | undefined)?.refusal;
-        const detail = again ? firstLine(again) : "Bugnet's gateway did not answer";
-        // An order applied to no sandbox is refunded, so it is never offered for use again
-        const gone =
-            (typeof refusal === "string" && spentRefusals.has(refusal)) ||
+        // No answer in time may still have applied it, so the paid order stays held for the agent
+        if (again === null) {
+            const detail = "Bugnet's gateway did not answer in time";
+            return this.stop(handle, t, { code: "unconfirmed", step, detail });
+        }
+        const sc = again.structuredContent as { refusal?: unknown; reason?: unknown } | undefined;
+        const refusal = typeof sc?.refusal === "string" ? sc.refusal : null;
+        const detail = firstLine(again);
+        const spent = refusal !== null && spentRefusals.has(refusal) && !notSpent.has(refusal);
+        if (sc?.reason === "exceeds_lifetime") {
+            if (spent) orders.drop(step.orderId);
+            return this.stop(handle, t, { code: "lifetime", ...(spent ? { step } : {}) });
+        }
+        const ended =
+            refusal === "sandbox_ended" ||
+            refusal === "sandbox_unknown" ||
             /has ended/.test(detail) ||
-            this.left(t) <= 0;
-        if (gone) {
+            (await this.endedNow(handle, t));
+        if (ended) {
             orders.drop(step.orderId);
             return this.stop(handle, t, { code: "ended", step });
         }
+        if (spent) {
+            orders.drop(step.orderId);
+            return this.stop(handle, t, { code: "refunded", step, detail });
+        }
         return this.stop(handle, t, { code: "unconfirmed", step, detail });
+    }
+
+    // One free status read, true only when it says the sandbox is gone
+    private async endedNow(handle: string, t: Tracked): Promise<boolean> {
+        const r = await this.call(
+            "bugnet_status",
+            { handle },
+            this.callMs(t, statusTimeoutMs),
+        ).catch(() => null);
+        const state = (r?.structuredContent as { state?: unknown } | undefined)?.state;
+        return state === "ended" || state === "failed";
     }
 
     // Whether an unpaid outcome paid after all, read as the agent's paid calls read it, stopping

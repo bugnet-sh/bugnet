@@ -326,6 +326,8 @@ interface Setup {
     pay: BridgePay;
     autopay: Autopay;
     today: { micros: number; read?: () => void };
+    // How long autopay let each gateway call run
+    waits: [string, number][];
     // What the order's page answers, over the stand-in's own paid flag
     page: { answer?: (orderId: string) => PublicOrderState | null | "throw" };
 }
@@ -346,6 +348,7 @@ function build(
     const { log, lines } = recordingLog();
     const tasks = new TaskLedger({ dir: join(dir, "tasks"), now: clock.now });
     const today: Setup["today"] = { micros: 0 };
+    const waits: Setup["waits"] = [];
     const page: Setup["page"] = {};
     const pay: BridgePay = {
         origin: testPayOrigin,
@@ -374,8 +377,12 @@ function build(
         log,
         now: clock.now,
         timers: clock.timers,
+        callSignal: (name, ms) => {
+            waits.push([name, ms]);
+            return new AbortController().signal;
+        },
     });
-    return { clock, box, remote, payer, lines, tasks, pay, autopay, today, page };
+    return { clock, box, remote, payer, lines, tasks, pay, autopay, today, page, waits };
 }
 
 async function started(over: Parameters<typeof build>[0] = {}): Promise<Setup> {
@@ -832,6 +839,120 @@ describe("auto-extend", () => {
         expect(s.payer.calls).toEqual([]);
         expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
         expect(s.autopay.takeNotes(handle)[0]).toContain("it is too close to the deadline");
+    });
+
+    it("keeps a redeem that was applied but answered too late as unconfirmed, for the agent", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const r = await inner(params, opts);
+            const a = params.arguments as { orderId?: string };
+            if (params.name === "bugnet_extend" && a.orderId && s.clock.now() < s.box.deadline) {
+                // Applied, then the bridge's own capped wait ran out past the old deadline
+                s.clock.jump(5 * minute);
+                throw new Error("The operation was aborted due to timeout");
+            }
+            return r;
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.box.deadline).toBe(testNow + 20 * minute);
+        const [line] = s.autopay.takeNotes(handle);
+        expect(line).toContain("the extension was not confirmed");
+        expect(line).not.toContain("ended first");
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toEqual(
+            expect.objectContaining({ orderId: "ord_extend1", state: "paid" }),
+        );
+        s.remote.callTool = inner;
+        const r = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(r.isError).toBeFalsy();
+        expect(s.remote.calls.filter((c) => c.name === "bugnet_extend").at(-1)!.args.orderId).toBe(
+            "ord_extend1",
+        );
+        expect(s.payer.calls).toHaveLength(1);
+    });
+
+    it("words a redeem Bugnet refused and refunded without saying the sandbox ended", async () => {
+        const s = await started();
+        const detail =
+            "extend: the price of more time changed. The extension was not applied and the payment is refunded.";
+        s.remote.redeemAnswer = failed(detail, { refusal: "abandoned" });
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            `Autopay stopped extending this sandbox: it paid order ord_extend1 for more time, but ` +
+                `Bugnet did not apply it (${detail}). Order ord_extend1 (claim "${claim}") can no ` +
+                "longer be used. If it was paid, it is refunded automatically, so do not pay it again.",
+        ]);
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toBeUndefined();
+    });
+
+    it("takes exceeds_lifetime on a redeem as the lifetime stop, with the refund", async () => {
+        const s = await started();
+        s.remote.redeemAnswer = failed(
+            "extend: that would pass the longest time a sandbox can run. The extension was not applied and the payment is refunded.",
+            { refusal: "abandoned", reason: "exceeds_lifetime" },
+        );
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)).toEqual([
+            "Autopay stopped extending this sandbox: it has reached the longest time a sandbox " +
+                `can run. It ends at ${iso(testNow + 10 * minute)}. Download what you need before ` +
+                `then. Order ord_extend1 (claim "${claim}") can no longer be used. If it was paid, ` +
+                "it is refunded automatically, so do not pay it again.",
+        ]);
+    });
+
+    it("reads status for a redeem refusal that names no cause, and says ended only when it is", async () => {
+        const s = await started();
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            const a = params.arguments as { orderId?: string };
+            if (params.name === "bugnet_extend" && a.orderId) {
+                s.box.state = "ended";
+                return failed("extend: the sandbox is not ready.");
+            }
+            return inner(params, opts);
+        };
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("but the sandbox ended first");
+        expect(names(s).filter((n) => n === "bugnet_status")).toHaveLength(2);
+    });
+
+    it("keeps the hold on a claim_mismatch redeem refusal, which says nothing of the order", async () => {
+        const s = await started();
+        s.remote.redeemAnswer = failed("extend: that claim is not this order's.", {
+            refusal: "claim_mismatch",
+        });
+        await s.clock.advance(checkAt, s.autopay);
+        expect(s.autopay.takeNotes(handle)[0]).toContain("the extension was not confirmed");
+        expect(s.pay.orders.heldFor(`extend\0${handle}\0small-10m-more`)).toEqual(
+            expect.objectContaining({ orderId: "ord_extend1" }),
+        );
+    });
+
+    it("gives no call more time than is left before the deadline", async () => {
+        const s = await started({ box: { deadline: testNow + 30 * minute } });
+        await s.clock.advance(30 * minute - extendLeadMs, s.autopay);
+        s.autopay.takeNotes(handle);
+        s.waits.length = 0;
+        // Touched with 100 s left, the extend may wait 100 s, not its own 150
+        await s.clock.advance(extendLeadMs - 100_000, s.autopay);
+        s.autopay.touch(handle);
+        await s.clock.advance(0, s.autopay);
+        expect(s.waits.slice(0, 2)).toEqual([
+            ["bugnet_status", 30_000],
+            ["bugnet_extend", 100_000],
+        ]);
+        // With 20 s left even status waits only 20 s, and no order is opened
+        const t = await started({ box: { deadline: testNow + 30 * minute } });
+        await t.clock.advance(30 * minute - extendLeadMs, t.autopay);
+        t.waits.length = 0;
+        await t.clock.advance(extendLeadMs - 20_000, t.autopay);
+        t.autopay.touch(handle);
+        await t.clock.advance(0, t.autopay);
+        expect(t.waits).toEqual([["bugnet_status", 20_000]]);
     });
 
     it("tells the agent a paid order is refunded when the sandbox ended before its redeem", async () => {

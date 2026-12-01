@@ -281,6 +281,9 @@ export function spentOrderText(step: Pick<PaymentStep, "orderId" | "claim">): st
     );
 }
 
+// A wrong claim or other terms say nothing about the order, which may be paid and still redeemable
+export const notSpent: ReadonlySet<string> = new Set(["claim_mismatch", "terms_mismatch"]);
+
 export const spentRefusals: ReadonlySet<string> = new Set([
     // The gateway's own word for an order the router refused outright, which Payments refunds
     "abandoned",
