@@ -246,7 +246,15 @@ export class TaskLedger {
         const name = nameOf(orderId);
         const from = join(this.dir, orderTask(orderId));
         const source = join(from, name);
-        if ((await lstat(source).catch(() => null))?.isFile() !== true) return;
+        // Only a missing order means nothing to tie, any other failure must fail the tie
+        let st: Stats;
+        try {
+            st = await lstat(source);
+        } catch (e) {
+            if (isMissing(e)) return;
+            throw new LedgerError("ledger_io");
+        }
+        if (!st.isFile()) throw new LedgerError("ledger_io");
         const task = handleTask(handle);
         const to = await this.folder(task);
         try {

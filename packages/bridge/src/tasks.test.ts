@@ -115,6 +115,19 @@ describe("the task ledger", () => {
         expect(await ledger.totals(task)).toEqual({ micros: 53_355, minutes: 70 });
     });
 
+    it("fails a tie it cannot read, and ties nothing only when there is no start order", async () => {
+        const ledger = new TaskLedger({ dir: tasks });
+        await ledger.claim(orderTask("ord_s"), "ord_s", { micros: 50_000, minutes: 10 }, caps);
+        const folder = join(tasks, orderTask("ord_s"));
+        await chmod(folder, 0o000);
+        try {
+            await expect(ledger.tie("ord_s", handle)).rejects.toThrow("ledger_io");
+        } finally {
+            await chmod(folder, 0o700);
+        }
+        await expect(ledger.tie("ord_never", handle)).resolves.toBeUndefined();
+    });
+
     it("settles a start order after it was tied", async () => {
         const ledger = new TaskLedger({ dir: tasks });
         await ledger.claim(orderTask("ord_s"), "ord_s", { micros: 50_000, minutes: 10 }, caps);

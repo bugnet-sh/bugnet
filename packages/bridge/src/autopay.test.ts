@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testConfig } from "@bugnet/gateway/testing";
@@ -1893,6 +1893,35 @@ describe("the bridge under autopay", () => {
             "The wallet on this computer did not pay: autopay could not read the sandbox's " +
                 "paid time.",
         );
+    });
+
+    it("marks a sandbox untied when its start order cannot be read", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        const folder = join(dir, "tasks", orderTask("ord_start1"));
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            // The ledger folder turns unreadable between the payment and the tie
+            if ((params.arguments as { orderId?: string }).orderId === "ord_start1") {
+                await chmod(folder, 0o000);
+            }
+            return inner(params, opts);
+        };
+        try {
+            await b.client.callTool({
+                name: "bugnet_start",
+                arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+            });
+        } finally {
+            await chmod(folder, 0o700);
+        }
+        expect(await s.tasks.untied(handle)).toBe(true);
+        const ext = await b.client.callTool({
+            name: "bugnet_extend",
+            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+        });
+        expect(text(ext)).toContain("autopay could not read or write its task ledger");
+        expect(s.payer.calls).toHaveLength(1);
     });
 
     it("checks the daily cap before the key signs", async () => {
