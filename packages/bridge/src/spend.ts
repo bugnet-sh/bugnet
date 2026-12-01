@@ -5,10 +5,12 @@ import { link, lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:f
 import { join } from "node:path";
 import { paymentCeilingUsd } from "./config.ts";
 
-export class LedgerError extends Error {
-    readonly code: "ledger_order" | "ledger_folder" | "ledger_io";
+export type LedgerCode = "ledger_order" | "ledger_folder" | "ledger_io" | "ledger_task";
 
-    constructor(code: "ledger_order" | "ledger_folder" | "ledger_io") {
+export class LedgerError extends Error {
+    readonly code: LedgerCode;
+
+    constructor(code: LedgerCode) {
         super(code);
         this.code = code;
     }
@@ -36,13 +38,13 @@ interface Entry {
 }
 
 // The first character is never "_", "-" or "." so names like __proto__ and ../x are refused
-const orderIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const orderIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const fileName = /^[0-9a-f]{64}$/;
 const maxFileBytes = 4096;
 const dayName = /^\d{4}-\d{2}-\d{2}$/;
 const staleTempMs = 10 * 60_000;
 
-const nameOf = (orderId: string) => createHash("sha256").update(orderId).digest("hex");
+export const nameOf = (orderId: string) => createHash("sha256").update(orderId).digest("hex");
 
 function checkOrder(orderId: string): void {
     if (typeof orderId !== "string" || !orderIdPattern.test(orderId)) {
@@ -73,7 +75,7 @@ function parse(text: string, name: string): Entry | null {
 }
 
 // Fails with EEXIST when anything, a symlink included, already has the name
-async function create(path: string, text: string): Promise<void> {
+export async function create(path: string, text: string): Promise<void> {
     const fh = await open(
         path,
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
@@ -94,7 +96,7 @@ async function create(path: string, text: string): Promise<void> {
 const unsyncable = new Set(["EISDIR", "EINVAL", "EPERM"]);
 
 // Makes a link or rename in the folder survive a power cut
-async function syncFolder(folder: string): Promise<void> {
+export async function syncFolder(folder: string): Promise<void> {
     let fh;
     try {
         fh = await open(folder, constants.O_RDONLY);
@@ -121,9 +123,25 @@ async function sweep(folder: string, pick: (name: string, st: Stats) => boolean)
     }
 }
 
+// Made when missing, and refused unless it is a folder only its owner can read
+export async function privateFolder(folder: string): Promise<void> {
+    try {
+        await mkdir(folder, { recursive: true, mode: 0o700 });
+    } catch {
+        throw new LedgerError("ledger_folder");
+    }
+    const st = await lstat(folder).catch(() => {
+        throw new LedgerError("ledger_folder");
+    });
+    const owner = process.getuid?.() ?? st.uid;
+    if (!st.isDirectory() || st.uid !== owner || (st.mode & 0o077) !== 0) {
+        throw new LedgerError("ledger_folder");
+    }
+}
+
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-const isMissing = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT";
+export const isMissing = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT";
 
 export class SpendLedger {
     private readonly dir: string;
@@ -147,18 +165,7 @@ export class SpendLedger {
 
     private async folder(day: string): Promise<string> {
         const folder = join(this.dir, day);
-        try {
-            await mkdir(folder, { recursive: true, mode: 0o700 });
-        } catch {
-            throw new LedgerError("ledger_folder");
-        }
-        const st = await lstat(folder).catch(() => {
-            throw new LedgerError("ledger_folder");
-        });
-        const owner = process.getuid?.() ?? st.uid;
-        if (!st.isDirectory() || st.uid !== owner || (st.mode & 0o077) !== 0) {
-            throw new LedgerError("ledger_folder");
-        }
+        await privateFolder(folder);
         return folder;
     }
 
