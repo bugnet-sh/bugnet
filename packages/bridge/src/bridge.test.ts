@@ -457,8 +457,9 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
 
     it("waits for a pay still running instead of opening and paying a second order", async () => {
         const { gw, payer, b, args, release, retryWaits } = await inFlight();
+        const waiting = retryWaits();
         const retry = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await retryWaits();
+        await waiting;
         release();
         const r = await retry;
         expect((r.structuredContent as { handle: string }).handle).toBe(testHandle);
@@ -475,11 +476,12 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
     it("names the order when a retry's own client gives up while pay still runs", async () => {
         const { payer, pay, b, args, release, retryWaits } = await inFlight();
         const gone = new AbortController();
+        const waiting = retryWaits();
         const second = b.client.callTool(
             { name: "bugnet_start", arguments: args },
             { signal: gone.signal },
         );
-        await retryWaits();
+        await waiting;
         gone.abort();
         await expect(second).rejects.toThrow();
         release();
@@ -495,8 +497,9 @@ describe.each(["legacy", "modern"] as const)("paying with pay, %s client", (era)
             pays: false,
             status: "unpaid",
         });
+        const waiting = retryWaits();
         const retry = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await retryWaits();
+        await waiting;
         release();
         const r = await retry;
         expect(r.isError).toBe(true);
@@ -872,11 +875,12 @@ describe.each(eraTexts)("paying for x402 allowances, $era client", ({ era, budge
         giveUp.abort();
         await expect(first).rejects.toThrow();
         const step = payer.calls[0]!.step;
+        const waiting = nextWait();
         const retry = b.client.callTool({
             name: "bugnet_x402_budget",
             arguments: { ...budgetArgs, amountUsd: "2.00", confirmPriceUsd: "2.003" },
         });
-        await nextWait();
+        await waiting;
         release();
         const r = await retry;
         expect(r.isError).toBeFalsy();
@@ -1615,8 +1619,9 @@ describe.each(eraTexts)("paying by link, $era client", ({ era, startPrompt, time
         const nextWait = holdWaits(pay.orders);
         const first = b.client.callTool({ name: "bugnet_start", arguments: args });
         await vi.waitFor(() => expect(reads).toBeGreaterThan(0), { timeout: 2_000 });
+        const waiting = nextWait();
         const second = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await nextWait();
+        await waiting;
         expect(gw.payments.orders.filter((o) => o.orderId === undefined)).toHaveLength(1);
         gw.payments.dev.pay(b.urls[0]!.split("/o/")[1]!);
         const [a, c] = await Promise.all([first, second]);
@@ -3329,8 +3334,9 @@ describe("the order's status read before pay", () => {
         const nextWait = holdWaits(pay.orders);
         const first = b.client.callTool({ name: "bugnet_start", arguments: args });
         await read;
+        const waiting = nextWait();
         const second = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await nextWait();
+        await waiting;
         release();
         await Promise.all([first, second]);
         expect(payer.calls).toHaveLength(1);
@@ -3367,8 +3373,9 @@ describe("the order's status read before pay", () => {
         const nextWait = holdWaits(pay.orders);
         const first = b.client.callTool({ name: "bugnet_start", arguments: args });
         await read;
+        const waiting = nextWait();
         const second = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await nextWait();
+        await waiting;
         release();
         const [one, two] = await Promise.all([first, second]);
         expect((one.structuredContent as { handle: string }).handle).toBe(testHandle);
@@ -3422,7 +3429,7 @@ describe("the order's status read before pay", () => {
             reading = resolve;
         });
         let first = "";
-        // The read's signal joins the call's cancel to a 10 s timeout, kept here by its reason
+        // The read ends on the cancel or a 10 s timeout, so the timeouts are kept to tell which
         const timeouts: AbortSignal[] = [];
         const timeout = AbortSignal.timeout.bind(AbortSignal);
         vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
@@ -3505,8 +3512,9 @@ describe("the order's status read before pay", () => {
         const nextWait = holdWaits(pay.orders);
         const first = b.client.callTool({ name: "bugnet_start", arguments: named });
         await read;
+        const waiting = nextWait();
         const second = b.client.callTool({ name: "bugnet_start", arguments: named });
-        await nextWait();
+        await waiting;
         release();
         const [one, two] = await Promise.all([first, second]);
         expect(payer.calls.map((c) => c.step.orderId)).toEqual([orderId]);
@@ -3545,8 +3553,9 @@ describe("the order's status read before pay", () => {
         );
         await read;
         const nextWait = holdWaits(pay.orders);
+        const waiting = nextWait();
         const waiter = b.client.callTool({ name: "bugnet_start", arguments: args });
-        await nextWait();
+        await waiting;
         cancel.abort();
         await expect(call).rejects.toThrow();
         const step = pay.orders.step(first)!;

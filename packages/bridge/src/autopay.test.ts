@@ -2198,9 +2198,10 @@ describe("the bridge under autopay", () => {
         const nextWait = holdWaits(s.pay.orders);
         const first = b.client.callTool({ name: "bugnet_start", arguments: named });
         await latches[0]!.reached;
+        const waiting = nextWait();
         const second = b.client.callTool({ name: "bugnet_start", arguments: named });
         // The second call sent its start and waits on the first's hold
-        await nextWait();
+        await waiting;
         expect(startsSent(s)).toHaveLength(2);
         latches[0]!.open();
         latches[1]!.open();
@@ -2228,12 +2229,13 @@ describe("the bridge under autopay", () => {
         const first = b.client.callTool({ name: "bugnet_start", arguments: named });
         await latches[0]!.reached;
         const cancel = new AbortController();
+        const waiting = nextWait();
         const duplicate = b.client.callTool(
             { name: "bugnet_start", arguments: named },
             { signal: cancel.signal },
         );
         // The duplicate sent its start and waits on the first's hold
-        await nextWait();
+        await waiting;
         expect(startsSent(s)).toHaveLength(2);
         let gated = false;
         void latches[1]!.reached.then(() => {
