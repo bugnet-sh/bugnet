@@ -136,6 +136,43 @@ export function promptMessage(step: PaymentStep, why?: string): string {
     return why ? `${why} ${pay}` : pay;
 }
 
+// The arguments bugnet_redeem takes for the order, as the agent must pass them
+function redeemArgs(step: PaymentStep, quoteId: string | undefined): string {
+    const id = step.orderId;
+    return quoteId
+        ? ` (orderId "${id}", claim "${step.claim}", quoteId "${quoteId}")`
+        : step.tool !== "bugnet_start"
+          ? ` (orderId "${id}", claim "${step.claim}" and this sandbox's handle)`
+          : ` (orderId "${id}", claim "${step.claim}")`;
+}
+
+// A payment may be on its way, so the agent redeems the order and the user never pays it again
+export function redeemLaterResult(
+    step: PaymentStep,
+    quoteId: string | undefined,
+    why: "settling" | "unread",
+): CallToolResult {
+    const id = step.orderId;
+    const first =
+        why === "settling"
+            ? `A payment for order ${id} is settling now, so the user must not pay again.`
+            : `Bugnet could not read the payment page of order ${id} just now, so the user ` +
+              "must not pay again before it is checked.";
+    const text =
+        `${first} Call bugnet_redeem with orderId and claim${redeemArgs(step, quoteId)}. ` +
+        "It waits for the payment and goes on once it lands.";
+    return {
+        isError: true,
+        content: [{ type: "text", text }],
+        structuredContent: {
+            message: text,
+            orderId: id,
+            claim: step.claim,
+            ...(quoteId ? { quoteId } : {}),
+        },
+    };
+}
+
 // The gateway's payment step for the order, worded as its own tool words it
 export function paymentStepResult(
     step: PaymentStep,
@@ -143,11 +180,7 @@ export function paymentStepResult(
     lead: readonly string[] = [],
 ): CallToolResult {
     const id = step.orderId;
-    const named = quoteId
-        ? ` (orderId "${id}", claim "${step.claim}", quoteId "${quoteId}")`
-        : step.tool !== "bugnet_start"
-          ? ` (orderId "${id}", claim "${step.claim}" and this sandbox's handle)`
-          : ` (orderId "${id}", claim "${step.claim}")`;
+    const named = redeemArgs(step, quoteId);
     // The link leads, since a client shows the first line of a result even when the agent does not
     const guide = [
         ...lead.map((line) => `${line}\n`),

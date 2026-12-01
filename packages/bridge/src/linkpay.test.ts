@@ -13,6 +13,7 @@ import {
     payLine,
     promptMessage,
     readLinkState,
+    redeemLaterResult,
     waitPaid,
 } from "./linkpay.ts";
 import type { PublicOrderState } from "./orders.ts";
@@ -274,4 +275,24 @@ it("words the pay prompt by what the payment buys", () => {
         "The wallet on this computer did not pay: pay could not be started. " +
             "Pay $0.05 USDC to start your Bugnet sandbox",
     );
+});
+
+it("tells the agent a payment may be on its way, never to pay again", () => {
+    const named = `(orderId "${step.orderId}", claim "${step.claim}", quoteId "q")`;
+    const tail =
+        `Call bugnet_redeem with orderId and claim ${named}. ` +
+        "It waits for the payment and goes on once it lands.";
+    expect((redeemLaterResult(step, "q", "settling").content[0] as { text: string }).text).toBe(
+        `A payment for order ${step.orderId} is settling now, so the user must not pay again. ` +
+            tail,
+    );
+    const unread = redeemLaterResult(step, "q", "unread");
+    expect((unread.content[0] as { text: string }).text).toBe(
+        `Bugnet could not read the payment page of order ${step.orderId} just now, so the user ` +
+            `must not pay again before it is checked. ${tail}`,
+    );
+    expect(unread).toMatchObject({
+        isError: true,
+        structuredContent: { orderId: step.orderId, claim: step.claim, quoteId: "q" },
+    });
 });

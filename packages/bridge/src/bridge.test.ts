@@ -28,7 +28,14 @@ import { keySigner, signerFromBytes } from "./keyfile.ts";
 import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { stderrLog } from "./log.ts";
 import { SpendLedger } from "./spend.ts";
-import { linkState, lostLinkText, paymentStepResult, promptTimeoutText } from "./linkpay.ts";
+import {
+    linkState,
+    lostLinkText,
+    paymentStepResult,
+    pollForMs,
+    promptTimeoutText,
+    redeemLaterResult,
+} from "./linkpay.ts";
 import { notPaidLine } from "./notpaid.ts";
 import { afterPaymentText, spentOrderText, unpaidText, type PublicOrderState } from "./orders.ts";
 import { solanaMainnet, usdcMint, type PayOutcome, type PaymentStep } from "./pay.ts";
@@ -2089,6 +2096,131 @@ describe.each(promptClients)("paying through the pay prompt of %s", (_n, client)
         expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
         expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
         expect(remote.calls).toHaveLength(1);
+    });
+
+    it.each([
+        ["paid", "the sandbox"],
+        ["settling", "a payment settling"],
+        ["unpaid", "the link"],
+        ["unread", "a page it could not read"],
+    ] as const)(
+        "reads the page once more after a 10-minute watch that ends %s, and gives %s",
+        async (last, _gives) => {
+            const clock = { t: testNow };
+            const remote = fakeRemote(handled);
+            const testPay = testPayments();
+            const pay = devPay(testPay, null, {
+                // Unpaid through the whole watch, then the last read after it
+                status: async (id) => {
+                    if (clock.t - testNow < pollForMs) return "unpaid";
+                    if (last === "unread") throw new Error("connect ECONNREFUSED 127.0.0.1:443");
+                    if (last === "paid") testPay.dev.pay(id);
+                    return last;
+                },
+                sleep: async (ms) => {
+                    clock.t += ms;
+                },
+            });
+            const b = await bridge({
+                remote,
+                ...client,
+                elicitUrl: () => ({ action: "accept" }),
+                deps: { now: () => clock.t, pay },
+            });
+            const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+            expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
+            if (last === "paid") {
+                expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
+                return;
+            }
+            const text = (r.content as { text: string }[])[0]!.text;
+            if (last === "unpaid") {
+                expect(r).toEqual(
+                    expect.objectContaining(
+                        paymentStepResult(standInStep, "q", [promptTimeoutText]),
+                    ),
+                );
+                return;
+            }
+            expect(r).toEqual(
+                expect.objectContaining(
+                    redeemLaterResult(
+                        standInStep,
+                        "q",
+                        last === "settling" ? "settling" : "unread",
+                    ),
+                ),
+            );
+            expect(text).toContain("the user must not pay again");
+            expect(text).not.toContain("Pay $0.05 USDC here");
+            expect(remote.calls).toHaveLength(1);
+        },
+    );
+
+    it.each([
+        ["paid", "starts the sandbox"],
+        ["settling", "says a payment is settling"],
+    ] as const)("reads the page after the user closed the prompt and %s", async (state, _does) => {
+        const remote = fakeRemote(handled);
+        const testPay = testPayments();
+        let declined = false;
+        const pay = devPay(testPay, null, {
+            status: async (id) => {
+                if (!declined) return "unpaid";
+                if (state === "paid") testPay.dev.pay(id);
+                return state;
+            },
+            sleep: () => new Promise((r) => setTimeout(r, 5)),
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => {
+                declined = true;
+                return { action: "decline" };
+            },
+            deps: { pay },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        if (state === "paid") {
+            expect(r.structuredContent).toEqual({ message: "fine", handle: testHandle });
+            expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]);
+        } else {
+            expect(r).toEqual(
+                expect.objectContaining(redeemLaterResult(standInStep, "q", "settling")),
+            );
+        }
+    });
+
+    it("closes an accepted prompt when the call is cancelled", async () => {
+        const remote = fakeRemote(handled);
+        let accepted = () => {};
+        const answered = new Promise<void>((r) => {
+            accepted = r;
+        });
+        const pay = devPay(testPayments(), null, {
+            status: async () => "unpaid",
+            sleep: () => new Promise((r) => setTimeout(r, 5)),
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => {
+                setTimeout(accepted, 20);
+                return { action: "accept" };
+            },
+            deps: { pay },
+        });
+        const giveUp = new AbortController();
+        const call = b.client.callTool(
+            { name: "bugnet_start", arguments: standInArgs },
+            { signal: giveUp.signal },
+        );
+        await answered;
+        giveUp.abort();
+        await expect(call).rejects.toThrow();
+        await vi.waitFor(() => expect(b.completed).toEqual([`bugnet-pay-${standInOrder}`]));
+        expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
     });
 
     it("closes the prompt of an order that expired and says so", async () => {

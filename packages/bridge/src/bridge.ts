@@ -31,6 +31,7 @@ import {
     promptMessage,
     promptTimeoutMs,
     promptTimeoutText,
+    redeemLaterResult,
     showLinkResult,
     firstWaitMs,
     readLinkState,
@@ -438,6 +439,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             // Ends the watch once the user closed the prompt or the client could not show it
             const closed = new AbortController();
             let answer = "accept";
+            let accepted = false;
+            // Closes the waiting dialog a client shows after the user accepted the prompt
+            const complete = () =>
+                ctx.mcpReq
+                    .notify({
+                        method: "notifications/elicitation/complete",
+                        params: { elicitationId },
+                    })
+                    .catch(() => {});
             ctx.mcpReq
                 .elicitInput(
                     {
@@ -456,6 +466,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     () => "failed",
                 )
                 .then((a) => {
+                    if (a === "accept") accepted = true;
                     if (a === "accept" || done.signal.aborted) return;
                     answer = a;
                     closed.abort();
@@ -469,26 +480,41 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     () => progress.note(payLine(paid)),
                 );
             } catch (e) {
-                if (ctx.mcpReq.signal.aborted) throw e;
+                if (ctx.mcpReq.signal.aborted) {
+                    if (accepted) await complete();
+                    throw e;
+                }
             } finally {
                 done.abort();
             }
-            if (outcome === undefined) {
-                // The order stays held on its link, which the agent now shows the user
-                if (answer === "failed") {
-                    openPage(pay, paid);
-                    return paymentStepResult(paid, quoteId, lead);
-                }
-                return paymentStepResult(paid, quoteId, [...lead, promptClosedText]);
+            // The order stays held on its link, which the agent now shows the user
+            if (outcome === undefined && answer === "failed") {
+                openPage(pay, paid);
+                return paymentStepResult(paid, quoteId, lead);
             }
-            await ctx.mcpReq
-                .notify({ method: "notifications/elicitation/complete", params: { elicitationId } })
-                .catch(() => {});
-            if (outcome === "paid") return redeemOrder(paid);
-            if (outcome === "timeout") {
-                return paymentStepResult(paid, quoteId, [...lead, promptTimeoutText]);
+            // A payment may have landed or be settling since the last look, so the page is read again
+            const last =
+                outcome === undefined || outcome === "timeout"
+                    ? await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?" as const)
+                    : outcome;
+            await complete();
+            if (outcome === "paid" || last === "paid") {
+                orders.markPaid(paid.orderId, "paid");
+                return redeemOrder(paid);
             }
-            return toolError(unpaidText(outcome, paid));
+            if (last === "unpaid") {
+                const closedBy = outcome === "timeout" ? promptTimeoutText : promptClosedText;
+                return paymentStepResult(paid, quoteId, [...lead, closedBy]);
+            }
+            if (last === "settling") return redeemLaterResult(paid, quoteId, "settling");
+            if (last === "?") return redeemLaterResult(paid, quoteId, "unread");
+            if (last === "expired" || last === null || last === "unknown_order") {
+                orders.forget(paid.orderId);
+                return toolError(
+                    unpaidText(last === "expired" ? "expired" : "unknown_order", paid),
+                );
+            }
+            return toolError(unpaidText("closed", paid));
         };
         return { redeemOrder, waitAndRedeem, promptAndRedeem };
     };
