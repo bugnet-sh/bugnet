@@ -627,18 +627,19 @@ describe("auto-extend", () => {
         expect(t.clock.pending()).toEqual([]);
     });
 
-    it("stops for good after a failed payment, and gives the task its dollars back", async () => {
+    it("stops for good after a payment that may have moved money, and keeps it counted", async () => {
         const s = await started();
-        s.payer.outcome = { kind: "declined", reason: "payment_invalid" };
+        s.payer.outcome = { kind: "declined", reason: "settle_failed" };
         await s.clock.advance(checkAt, s.autopay);
         expect(names(s)).toEqual(["bugnet_status", "bugnet_extend"]);
         expect(s.autopay.takeNotes(handle)).toEqual([
             "Autopay stopped extending this sandbox. The wallet on this computer did not pay: " +
-                "Payments refused the payment as invalid (payment_invalid), most often because " +
-                "the wallet holds too little USDC. It ends at " +
-                `${iso(testNow + 10 * minute)}.`,
+                `Payments refused the payment (settle_failed). It ends at ${iso(testNow + 10 * minute)}.`,
         ]);
-        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
         // The user extended it by hand and the agent goes on using it, still no autopay
         s.payer.outcome = { kind: "paid" };
         s.box.deadline = testNow + 60 * minute;
@@ -649,6 +650,49 @@ describe("auto-extend", () => {
         expect(s.payer.calls).toHaveLength(1);
         expect(s.remote.calls.filter((c) => c.name === "bugnet_status")).toHaveLength(1);
     });
+
+    it.each([
+        ["key_fetch", { kind: "unavailable", reason: "key_fetch" }],
+        ["payment_invalid", { kind: "declined", reason: "payment_invalid" }],
+    ] as const)(
+        "tries again after a %s refusal that moved nothing, and the agent's extension is autopaid",
+        async (_n, outcome) => {
+            const s = await started();
+            const b = await bridgeWith(s);
+            s.payer.outcome = outcome;
+            await s.clock.advance(checkAt, s.autopay);
+            expect(s.clock.pending()).toEqual([30_000]);
+            expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 0, minutes: 0 });
+            // The refused order is not held on a link, so the agent's own call pays a new one
+            s.payer.outcome = { kind: "paid" };
+            const r = await b.client.callTool({
+                name: "bugnet_extend",
+                arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+            });
+            expect(r.isError).toBeFalsy();
+            expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_extend1", "ord_extend2"]);
+            await s.clock.advance(30_000, s.autopay);
+            expect(s.payer.calls).toHaveLength(2);
+        },
+    );
+
+    it.each([
+        ["key_pay_to", "the wallet key could not pay it (key_pay_to)"],
+        ["key_network", "the wallet key could not pay it (key_network)"],
+        ["key_price", "the wallet key could not pay it (key_price)"],
+    ])(
+        "stops for good on the key's %s refusal, which a retry cannot fix",
+        async (reason, cause) => {
+            const s = await started();
+            s.payer.outcome = { kind: "declined", reason };
+            await s.clock.advance(checkAt, s.autopay);
+            expect(s.autopay.takeNotes(handle)).toEqual([
+                "Autopay stopped extending this sandbox. The wallet on this computer did not pay: " +
+                    `${cause}. It ends at ${iso(testNow + 10 * minute)}.`,
+            ]);
+            expect(s.clock.pending()).toEqual([]);
+        },
+    );
 
     it("keeps an unsure payment counted, and redeems it once its page says paid", async () => {
         const s = await started();

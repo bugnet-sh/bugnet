@@ -152,6 +152,14 @@ function movedNothing(o: PayOutcome): boolean {
     return o.reason.startsWith("key_") && o.reason !== "key_busy";
 }
 
+// The key's refusals of the order itself, which no later try of the same terms passes
+const lasting: ReadonlySet<string> = new Set([
+    "key_pay_to",
+    "key_network",
+    "key_price",
+    "key_amount",
+]);
+
 // The key signer's own refusals for the two caps it holds
 function signerCap(o: PayOutcome): CapName | null {
     if (o.kind !== "unavailable") return null;
@@ -228,7 +236,8 @@ type Stop =
 // Ends auto-extend for this deadline only, never for good
 type Park =
     | { why: "idle" | "gateway" | "no_offer" | "busy" | "ledger" | "late" }
-    | { why: "refused"; detail: string };
+    | { why: "refused"; detail: string }
+    | { why: "unpaid"; line: string };
 
 // States a sandbox never comes back from
 const ended: ReadonlySet<unknown> = new Set(["ended", "failed", "stopping"]);
@@ -678,16 +687,18 @@ export class Autopay {
         const cause =
             park.why === "refused"
                 ? `${head}: the extension was refused (${park.detail}).`
-                : {
-                      idle: `${head}, since no call used it for ${idleMs / 60_000} minutes.`,
-                      no_offer: `${head}: no extension was on offer.`,
-                      busy: `${head}: an extension the agent asked for was still under way.`,
-                      gateway: `${head}: Bugnet's gateway did not answer.`,
-                      ledger:
-                          `${head}: autopay could not read or write its task ledger in ` +
-                          "~/.config/bugnet/tasks.",
-                      late: `${head}: it is too close to the deadline.`,
-                  }[park.why];
+                : park.why === "unpaid"
+                  ? `${head}. ${park.line}`
+                  : {
+                        idle: `${head}, since no call used it for ${idleMs / 60_000} minutes.`,
+                        no_offer: `${head}: no extension was on offer.`,
+                        busy: `${head}: an extension the agent asked for was still under way.`,
+                        gateway: `${head}: Bugnet's gateway did not answer.`,
+                        ledger:
+                            `${head}: autopay could not read or write its task ledger in ` +
+                            "~/.config/bugnet/tasks.",
+                        late: `${head}: it is too close to the deadline.`,
+                    }[park.why];
         this.note(handle, `${cause}${this.endsAt(t)} Call bugnet_extend to add time.`);
     }
 
@@ -914,6 +925,15 @@ export class Autopay {
         const pay = this.deps.pay;
         if (outcome.kind !== "unknown" && !spentOutcome(outcome)) {
             const cap = signerCap(outcome);
+            // Nothing moved and a later try may pass, and the order is tried so it is never paid
+            if (cap === null && movedNothing(outcome) && !lasting.has(outcome.reason)) {
+                pay.orders.forget(step.orderId);
+                this.retry(handle, t, {
+                    why: "unpaid",
+                    line: notPaidLine({ kind: "outcome", outcome }),
+                });
+                return false;
+            }
             if (cap === null) {
                 this.stop(handle, t, { code: "payment", why: { kind: "outcome", outcome } });
                 return false;
