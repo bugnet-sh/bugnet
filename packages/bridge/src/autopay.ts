@@ -540,10 +540,12 @@ export class Autopay {
         );
     }
 
+    // A restart forgets which sandboxes the bridge started, so a raised cap reaches only new ones
     private raiseText(cap: CapName): string {
         return (
-            `raise ${cap} in ${settingsPath} (at most ${ceilings[cap]}) and restart the bridge` +
-            (cap === "daily_usd" ? ", or wait for the next UTC day" : "")
+            (cap === "daily_usd" ? "daily_usd counts again from 0 at the next UTC day. " : "") +
+            `A raised ${cap} in ${settingsPath} (at most ${ceilings[cap]}) applies to sandboxes ` +
+            "started after the bridge restarts."
         );
     }
 
@@ -560,7 +562,7 @@ export class Autopay {
             ...(deadline !== undefined
                 ? [`This sandbox ends at ${new Date(deadline).toISOString()}.`]
                 : []),
-            `To let autopay pay it, ${this.raiseText(hit.cap)}.`,
+            this.raiseText(hit.cap),
             "The user may still pay this one order by hand at its link.",
         ];
     }
@@ -643,8 +645,8 @@ export class Autopay {
                     `${head}: the next ${hit.ask.minutes} min for ${usdText(hit.ask.micros)} ` +
                     `would pass ${hit.cap} (${this.limit(hit.cap)}). ${this.spentText(hit)}.` +
                     this.endsAt(t) +
-                    ` To let autopay go on, ${this.raiseText(hit.cap)}. Or call bugnet_extend ` +
-                    "and the user pays that extension by hand at its link.";
+                    " To add time now, call bugnet_extend and the user pays that extension by hand " +
+                    `at its link. ${this.raiseText(hit.cap)}`;
                 Object.assign(log, { cap: hit.cap });
                 break;
             }

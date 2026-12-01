@@ -330,11 +330,13 @@ It keeps each task's spend in `~/.config/bugnet/tasks/`, named by a hash of the 
 so restarting the bridge does not reset a task's budget. Each payment is in the daily spend ledger
 too.
 
-Autopay pays only for what this bridge started: a start order it opened itself, and the
-extensions and x402 allowances of a sandbox it started with autopay on. A handle or an order the
-agent got from anywhere else goes to its pay link instead, with the line
-`autopay pays only for sandboxes this bridge started`, so a prompt injection cannot hand it
-someone else's order or sandbox.
+Autopay pays only for what this bridge started: a start order Bugnet opened for one of its own
+calls that named no order, and the extensions and x402 allowances of a sandbox it started with
+autopay on. A handle or an order the agent got from anywhere else goes to its pay link instead,
+with the line `autopay pays only for sandboxes this bridge started`, and a fresh start never
+reuses such an order, so a prompt injection cannot hand it someone else's order or sandbox. This
+is kept in memory: after a restart, the agent's extensions and allowances for sandboxes started
+before it go to the pay link too.
 
 The bridge drops the approval flag from `bugnet_start`, `bugnet_extend` and
 `bugnet_x402_budget`, so your client treats them as ordinary tools. Claude Code then asks for
@@ -362,11 +364,14 @@ of these hold:
 - the sandbox is running, and the agent has not called `bugnet_stop` on it
 - a tool call named the sandbox in the last 20 minutes
 - the task's `task_usd` and `task_hours`, `max_payment_usd` and `daily_usd` allow one more
-- at least 90 seconds are left, and no extension of that sandbox is being paid already.
+- at least 90 seconds are left, and no extension of that sandbox is being paid, is paid but not
+  yet applied, or may have been paid.
 
 Then it looks again 4 minutes before the new deadline. Only one extension of a sandbox is paid at
 a time: the agent's own `bugnet_extend` waits for a look under way, and a look waits for the
-agent's. The next tool result that names the sandbox carries a line such as
+agent's. While it waits, the agent's call shows the progress line
+`waiting for autopay's extension of this sandbox` every 5 seconds and can be cancelled. The wait
+is normally a few seconds, and at most about 12 minutes when a payment is slow to settle. The next tool result that names the sandbox carries a line such as
 `Autopay extended this sandbox by 10 min for $0.003355 (task: $0.0234 of $5 spent).`
 
 It stops for good, and says why on that next result and in the log, when:
@@ -374,20 +379,24 @@ It stops for good, and says why on that next result and in the log, when:
 - the agent calls `bugnet_stop` on the sandbox, counted the moment the call is sent
 - a cap is reached: `task_usd`, `task_hours`, `max_payment_usd` or `daily_usd`
 - the sandbox has reached the longest time it can run
-- a payment fails, or its outcome is unclear, or a paid extension is not confirmed
+- a payment that may have moved money fails, or its outcome is unclear, or a paid extension is
+  not confirmed
+- the wallet key refuses the order's wallet, network or price, which no later try passes
 - the sandbox has ended.
 
-Anything else that charged nothing, such as a slow answer, a price that moved or a ledger it could
-not read once, is tried again every 30 seconds while there is time, and then that deadline passes
-without an extension. A sandbox nobody used for 20 minutes is not extended either, so it ends at
+Anything else that charged nothing, such as a slow answer, a price that moved, a ledger it could
+not read once or a payment refused before anything moved, is tried again every 30 seconds while
+there is time, and then that deadline passes without an extension. A sandbox nobody used for 20 minutes is not extended either, so it ends at
 its deadline unless the agent uses it before then. The bridge does not tell whether a command is
 still running in the sandbox, so a long job counts as use only while the agent follows it with
 `bugnet_job`. After a restart the bridge no longer extends the sandboxes it started before.
 
 **When a cap is reached.** The bridge pays nothing and answers plainly: which cap, what the task
 or the day has spent, when the sandbox ends, and the setting to raise in
-`~/.config/bugnet/mcp.toml` (then restart the bridge). The order stays open on its pay link, which
-the answer gives as `Pay $X USDC here: <link>`, so you may still pay that one order by hand.
+`~/.config/bugnet/mcp.toml`. Settings are read when the bridge starts, and a restart forgets which
+sandboxes it started, so a raised cap applies to sandboxes started after the restart. `daily_usd`
+also counts again from 0 each UTC day. The order stays open on its pay link, which the answer
+gives as `Pay $X USDC here: <link>`, so you may still pay that one order by hand.
 
 **Warning.** Autopay spends with no one watching. An agent misled by a prompt injection, for
 example in a file or web page it reads, could start sandboxes and spend up to `task_usd` on each

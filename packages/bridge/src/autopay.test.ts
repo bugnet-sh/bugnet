@@ -559,9 +559,10 @@ describe("auto-extend", () => {
         expect(s.autopay.takeNotes(handle)).toEqual([
             "Autopay stopped extending this sandbox: the next 10 min for $0.003355 would pass " +
                 "task_usd ($0.005). This task has spent $0.003355 for 20 paid min so far. It ends " +
-                `at ${iso(testNow + 20 * minute)}. To let autopay go on, raise task_usd in ` +
-                "~/.config/bugnet/mcp.toml (at most 100) and restart the bridge. Or call " +
-                "bugnet_extend and the user pays that extension by hand at its link.",
+                `at ${iso(testNow + 20 * minute)}. To add time now, call bugnet_extend and the ` +
+                "user pays that extension by hand at its link. A raised task_usd in " +
+                "~/.config/bugnet/mcp.toml (at most 100) applies to sandboxes started after the " +
+                "bridge restarts.",
         ]);
         expect(s.clock.pending()).toEqual([]);
         expect(s.lines.join("")).toContain('"cap":"task_usd"');
@@ -1386,8 +1387,8 @@ describe("the bridge under autopay", () => {
                 `Autopay did not pay order ${id}: it would pass task_usd ($0.003).`,
                 `This task has spent $0.00 for ${paidMin} paid min so far, and the order asks ${price}${minutes}.`,
                 `This sandbox ends at ${iso(testNow + 10 * minute)}.`,
-                "To let autopay pay it, raise task_usd in ~/.config/bugnet/mcp.toml (at most 100) " +
-                    "and restart the bridge.",
+                "A raised task_usd in ~/.config/bugnet/mcp.toml (at most 100) applies to " +
+                    "sandboxes started after the bridge restarts.",
                 "The user may still pay this one order by hand at its link.",
                 `Pay ${price} USDC here: ${testPayOrigin}/o/${id}`,
             ]);
@@ -1420,8 +1421,9 @@ describe("the bridge under autopay", () => {
         expect(text(r).split("\n").slice(0, 4)).toEqual([
             "Autopay did not pay order ord_start1: it would pass daily_usd ($5).",
             "Payments from this computer's wallet total $4.99 today (UTC), and the order asks $0.05.",
-            "To let autopay pay it, raise daily_usd in ~/.config/bugnet/mcp.toml (at most 100) " +
-                "and restart the bridge, or wait for the next UTC day.",
+            "daily_usd counts again from 0 at the next UTC day. A raised daily_usd in " +
+                "~/.config/bugnet/mcp.toml (at most 100) applies to sandboxes started after the " +
+                "bridge restarts.",
             "The user may still pay this one order by hand at its link.",
         ]);
         expect(await s.tasks.totals(orderTask("ord_start1"))).toEqual({ micros: 0, minutes: 0 });
