@@ -2250,6 +2250,52 @@ describe.each(promptClients)("paying through the pay prompt of %s", (_n, client)
         expect(pay.orders.heldFor(key)).toMatchObject({ orderId: standInOrder, state: "unknown" });
     });
 
+    it("never runs pay on an order whose prompt the user closed, and says why", async () => {
+        const dear = {
+            accepts: [
+                {
+                    scheme: "exact",
+                    network: solanaMainnet,
+                    asset: usdcMint,
+                    amount: "60000",
+                    payTo: "P",
+                    extra: { memo: standInOrder },
+                },
+            ],
+        };
+        const remote = fakeRemote(() => stepResult(dear));
+        const payer = payingPayer(testPayments());
+        const pay = devPay(testPayments(), payer, {
+            status: async () => "unpaid",
+            sleep: () => new Promise((r) => setTimeout(r, 5)),
+        });
+        const b = await bridge({
+            remote,
+            ...client,
+            elicitUrl: () => ({ action: "decline" }),
+            deps: { pay },
+        });
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        const named = {
+            ...standInArgs,
+            confirmPriceUsd: "0.06",
+            orderId: standInOrder,
+            claim: standInClaim,
+        };
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: named });
+        const linked = notPaidLine({ kind: "linked" });
+        expect(payer.calls).toEqual([]);
+        expect(b.prompts[1]).toBe(`${linked} Pay $0.06 USDC to start your Bugnet sandbox`);
+        expect(r).toEqual(
+            expect.objectContaining(
+                paymentStepResult({ ...standInStep, amountMicros: 60_000 }, "q", [
+                    linked,
+                    promptClosedText,
+                ]),
+            ),
+        );
+    });
+
     it("closes the prompt of an order that expired and says so", async () => {
         const remote = fakeRemote(handled);
         const pay = devPay(testPayments(), null, { status: async () => "expired" });

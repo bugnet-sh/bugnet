@@ -131,13 +131,13 @@ export class PaidOrders {
         return { ...e.step, state: e.state };
     }
 
-    // Marks the order as being paid, with the one pay promise every waiting call shares
+    // Marks the order as being paid or watched, with the one promise every waiting call shares
+    // A watch on the order's link is no pay run, so only markTried says the wallet ran on it
     markPaying(orderId: string, flight: Promise<unknown>): void {
         this.sweep();
         const e = this.entries.get(orderId);
         if (!e) return;
         e.state = "paying";
-        e.tried = true;
         e.at = this.now();
         this.flights.set(orderId, flight);
     }

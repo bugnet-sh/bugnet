@@ -185,6 +185,7 @@ it("holds a pay in flight and forgets an order without forgetting it was tried",
     const k = "start\0small-10m";
     orders.see(k, step);
     const flight = Promise.resolve("done");
+    orders.markTried(step.orderId);
     orders.markPaying(step.orderId, flight);
     expect(orders.heldFor(k)).toEqual({ ...step, state: "paying" });
     expect(orders.flight(step.orderId)).toBe(flight);
@@ -355,4 +356,14 @@ it("finds a hold under each of its keys, and only those", () => {
     // A later sight with one key keeps no stale second key
     orders.see("start\0small-10m\x0020", step);
     expect(orders.heldFor("start\0small-10m\x0030")).toBeUndefined();
+});
+
+it("never counts a watch on an order's link as a pay run", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m", step);
+    orders.holdLink(orderId);
+    orders.markPaying(orderId, Promise.resolve("watching"));
+    expect(orders.heldFor("start\0small-10m")?.state).toBe("paying");
+    expect(orders.tried(orderId)).toBe(false);
+    expect(orders.linkOpened(orderId)).toBe(true);
 });
