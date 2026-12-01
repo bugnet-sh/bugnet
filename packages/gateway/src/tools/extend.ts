@@ -125,6 +125,9 @@ async function applyExtension(
     return { ambiguous: true };
 }
 
+// A client that extends by itself stops on this field, never on the wording
+const lifetimeField = { reason: "exceeds_lifetime" };
+
 export interface ExtendPaidOptions {
     minutes: number | null;
     retry: string;
@@ -152,7 +155,10 @@ export async function extendPaid(
             `${err.message}. The extension was not applied${refund}`,
             null,
             null,
-            abandonedFields(order.orderId),
+            {
+                ...abandonedFields(order.orderId),
+                ...(err.reason === "EXCEEDS_LIFETIME" ? lifetimeField : {}),
+            },
         );
     }
     if ("unsent" in applied) {
@@ -277,6 +283,9 @@ export const registerExtendTool: Register = (server, deps) => {
                                 "invalid",
                                 "extend: that would pass the longest time a sandbox can run, " +
                                     "download what you need before the deadline",
+                                null,
+                                null,
+                                lifetimeField,
                             );
                         }
                         throw e;
