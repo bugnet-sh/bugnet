@@ -19,7 +19,7 @@ import {
 import { setTimeout as sleepFor } from "node:timers/promises";
 import type { PinnedKey } from "@bugnet/seal";
 import pkg from "../package.json" with { type: "json" };
-import { withNotes, type Autopay } from "./autopay.ts";
+import { orderMinutes, withNotes, type Autopay } from "./autopay.ts";
 import {
     canElicitUrl,
     lostLinkText,
@@ -720,6 +720,10 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 ? orderKey(name, { ...args, minutes: echoed })
                 : null;
         orders.see(key, paid, echoKey !== key ? echoKey : null);
+        orders.noteTerms(paid.orderId, {
+            micros: paid.amountMicros,
+            minutes: orderMinutes(name, args, result as CallToolResult),
+        });
         if (why !== null) {
             return linkPath(paid, {
                 kind: "check",
@@ -847,6 +851,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (deps.autopay) {
             deps.autopay.observe(req.params.name, { ...req.params.arguments }, result);
             await deps.autopay.tieStart(req.params.name, result);
+            const args = { ...req.params.arguments };
+            await deps.autopay.countPaid(req.params.name, args, result, mine);
             if (mine !== null) await deps.autopay.started(mine, result);
         }
         return withoutEnvelope(result) as CallToolResult | InputRequiredResult;

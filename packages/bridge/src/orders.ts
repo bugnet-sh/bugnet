@@ -55,6 +55,12 @@ interface Entry {
     at: number;
 }
 
+export interface OrderTerms {
+    micros: number;
+    // Null when the order's minutes could not be read
+    minutes: number | null;
+}
+
 // A start order is redeemed well within this, so ownership is kept no longer
 const ownTtlMs = 2 * 3_600_000;
 
@@ -63,6 +69,8 @@ export class PaidOrders {
     private readonly flights = new Map<string, Promise<unknown>>();
     // Start orders the gateway opened for this bridge's own calls, the only ones it may adopt
     private readonly ownOrders = new Map<string, number>();
+    // What each relayed order costs and buys, kept after its hold so a payment by hand is counted
+    private readonly orderTerms = new Map<string, OrderTerms & { at: number }>();
     private readonly now: () => number;
 
     constructor(now: () => number) {
@@ -223,9 +231,23 @@ export class PaidOrders {
     }
 
     isOwn(orderId: string): boolean {
+        this.pruneOwn();
+        return this.ownOrders.has(orderId);
+    }
+
+    noteTerms(orderId: string, terms: OrderTerms): void {
+        this.orderTerms.set(orderId, { ...terms, at: this.now() });
+    }
+
+    terms(orderId: string): OrderTerms | undefined {
+        this.pruneOwn();
+        return this.orderTerms.get(orderId);
+    }
+
+    private pruneOwn(): void {
         const t = this.now();
         for (const [id, at] of this.ownOrders) if (t >= at + ownTtlMs) this.ownOrders.delete(id);
-        return this.ownOrders.has(orderId);
+        for (const [id, e] of this.orderTerms) if (t >= e.at + ownTtlMs) this.orderTerms.delete(id);
     }
 }
 

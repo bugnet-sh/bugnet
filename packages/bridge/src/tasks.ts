@@ -218,6 +218,28 @@ export class TaskLedger {
         await settleFile(join(this.dir, held.task), orderId, body);
     }
 
+    // An unreadable entry counts as present, so a payment is never recorded twice
+    async has(task: string, orderId: string): Promise<boolean> {
+        checkTask(task);
+        checkOrder(orderId);
+        const e = await readEntry(join(this.dir, task), nameOf(orderId), parse);
+        return e !== null;
+    }
+
+    // A payment autopay did not make, such as one by hand at the link, still counts in full
+    async record(task: string, orderId: string, add: TaskTotals): Promise<void> {
+        checkOrder(orderId);
+        checkAmount(add);
+        const folder = await this.folder(task);
+        await claimFile(
+            folder,
+            orderId,
+            this.body(orderId, add, "spent"),
+            () => this.sum(folder),
+            () => false,
+        );
+    }
+
     // Kept beside the task's orders, so the mark outlives the process that could not tie
     async markUntied(handle: string): Promise<void> {
         const folder = await this.folder(handleTask(handle));

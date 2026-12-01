@@ -326,6 +326,7 @@ you set it, and `daily_usd` still holds across all bridges. `task_hours` counts 
 rounded down. Before each payment the bridge checks the task's dollars and paid time, then the
 per-payment and daily caps, and pays at most the amount the order asks. Paid time is the larger of
 what autopay paid and the time the sandbox already has, so a window you paid by hand counts too.
+`task_usd` counts payments made by hand at the link too.
 It keeps each task's spend in `~/.config/bugnet/tasks/`, named by a hash of the sandbox's handle,
 so restarting the bridge does not reset a task's budget. Each payment is in the daily spend ledger
 too.

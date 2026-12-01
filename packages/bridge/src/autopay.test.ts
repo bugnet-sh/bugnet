@@ -1827,6 +1827,71 @@ describe("the bridge under autopay", () => {
         },
     );
 
+    it("counts a start paid by hand in task_usd, so auto-extend stops at the cap", async () => {
+        const s = build({ settings: { taskMicros: 60_000, maxPaymentMicros: 40_000 } });
+        const b = await bridgeWith(s);
+        const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+        const capped = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect(text(capped)).toMatch(
+            /^Autopay did not pay order ord_start1: it would pass max_payment_usd/,
+        );
+        // The user pays $0.05 at the link, and the agent redeems the order
+        s.remote.orders.get("ord_start1")!.paid = true;
+        const r = await b.client.callTool({
+            name: "bugnet_redeem",
+            arguments: { orderId: "ord_start1", claim, quoteId: "q" },
+        });
+        expect((r.structuredContent as { handle: string }).handle).toBe(handle);
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({ micros: 50_000, minutes: 10 });
+        // Two extensions fit under $0.06, the third would pass it
+        for (let i = 0; i < 3; i++) {
+            s.autopay.touch(handle);
+            await s.clock.advance(10 * minute, s.autopay);
+        }
+        expect(s.payer.calls.map((c) => c.orderId)).toEqual(["ord_extend2", "ord_extend3"]);
+        const notes = s.autopay.takeNotes(handle);
+        expect(notes.at(-1)).toMatch(
+            /^Autopay stopped extending this sandbox: the next 10 min for \$0\.003355 would pass task_usd \(\$0\.06\)\. This task has spent \$0\.05671/,
+        );
+    });
+
+    it("counts an extension the user paid by hand at its link in the sandbox's task", async () => {
+        const s = await started({ settings: { maxPaymentMicros: 3_000 } });
+        const b = await bridgeWith(s);
+        const ext = { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" };
+        await b.client.callTool({ name: "bugnet_extend", arguments: ext });
+        expect(s.payer.calls).toEqual([]);
+        s.remote.orders.get("ord_extend1")!.paid = true;
+        await b.client.callTool({
+            name: "bugnet_redeem",
+            arguments: { orderId: "ord_extend1", claim, handle },
+        });
+        expect(await s.tasks.totals(handleTask(handle))).toEqual({
+            micros: morePrice,
+            minutes: 10,
+        });
+    });
+
+    it("never autopays a sandbox whose own start it cannot price", async () => {
+        const s = build();
+        const b = await bridgeWith(s);
+        // A start the gateway answered without a payment step leaves no amount to count
+        const inner = s.remote.callTool;
+        s.remote.callTool = async (params, opts) => {
+            if (params.name === "bugnet_start") {
+                return ok({ handle, orderId: "ord_free", deadline: iso(s.box.deadline) });
+            }
+            return inner(params, opts);
+        };
+        await b.client.callTool({
+            name: "bugnet_start",
+            arguments: { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" },
+        });
+        expect(await s.tasks.untied(handle)).toBe(true);
+        await s.clock.advance(30 * minute, s.autopay);
+        expect(names(s).filter((n) => n === "bugnet_status")).toEqual([]);
+    });
+
     it("pays a start order it opened itself when the agent names it again", async () => {
         const s = build();
         const b = await bridgeWith(s);

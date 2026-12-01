@@ -128,6 +128,19 @@ describe("the task ledger", () => {
         await expect(ledger.tie("ord_never", handle)).resolves.toBeUndefined();
     });
 
+    it("records a payment made elsewhere as spent, once, and says whether a task has an order", async () => {
+        const ledger = new TaskLedger({ dir: tasks });
+        const task = handleTask(handle);
+        expect(await ledger.has(task, "ord_hand")).toBe(false);
+        await ledger.record(task, "ord_hand", { micros: 50_000, minutes: 10 });
+        await ledger.record(task, "ord_hand", { micros: 50_000, minutes: 10 });
+        expect(await ledger.has(task, "ord_hand")).toBe(true);
+        expect(await new TaskLedger({ dir: tasks }).totals(task)).toEqual({
+            micros: 50_000,
+            minutes: 10,
+        });
+    });
+
     it("settles a start order after it was tied", async () => {
         const ledger = new TaskLedger({ dir: tasks });
         await ledger.claim(orderTask("ord_s"), "ord_s", { micros: 50_000, minutes: 10 }, caps);

@@ -336,11 +336,62 @@ export class Autopay {
         try {
             await this.deps.tasks.tie(sc.orderId, handle);
         } catch {
-            this.untiedHandles.add(handle);
-            this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
-            await this.deps.tasks.markUntied(handle).catch(() => {
-                this.deps.log.warn("autopay untied mark not kept", { handle: handleTag(handle) });
+            await this.untie(handle);
+        }
+    }
+
+    // Every payment for a sandbox counts in task_usd, a start or extension paid by hand included
+    async countPaid(
+        tool: string,
+        args: Record<string, unknown>,
+        result: RemoteResult,
+        adopted: string | null,
+    ): Promise<void> {
+        if (isInputRequiredResult(result) || (result as CallToolResult).isError) return;
+        const sc = (result as CallToolResult).structuredContent as
+            { orderId?: unknown; handle?: unknown } | undefined;
+        const orderId =
+            typeof sc?.orderId === "string"
+                ? sc.orderId
+                : typeof args.orderId === "string"
+                  ? args.orderId
+                  : null;
+        const named = isHandle(args.handle) ? args.handle : isHandle(sc?.handle) ? sc.handle : null;
+        const handle = adopted ?? (named !== null && this.owned.has(named) ? named : null);
+        if (orderId === null || handle === null) return;
+        const task = handleTask(handle);
+        try {
+            if (await this.deps.tasks.has(task, orderId)) return;
+            const terms = this.deps.pay.orders.terms(orderId);
+            if (terms === undefined || terms.minutes === null) return this.untie(handle);
+            await this.deps.tasks.record(task, orderId, {
+                micros: terms.micros,
+                minutes: terms.minutes,
             });
+            this.deps.log.info("autopay counted a payment it did not make", {
+                handle: handleTag(handle),
+                orderId,
+                micros: terms.micros,
+            });
+        } catch {
+            await this.untie(handle);
+        }
+    }
+
+    // A sandbox whose spend cannot be told is never tracked or autopaid again
+    private async untie(handle: string): Promise<void> {
+        this.untiedHandles.add(handle);
+        this.deps.log.warn("autopay task not tied", { handle: handleTag(handle) });
+        await this.deps.tasks.markUntied(handle).catch(() => {
+            this.deps.log.warn("autopay untied mark not kept", { handle: handleTag(handle) });
+        });
+        const t = this.tracked.get(handle);
+        if (t) {
+            const why: NotPaid = {
+                kind: "outcome",
+                outcome: { kind: "unavailable", reason: "autopay_ledger" },
+            };
+            this.stop(handle, t, { code: "payment", why });
         }
     }
 
