@@ -1,6 +1,6 @@
 // Paid orders the bridge has not redeemed yet, kept in memory so a retry never pays twice
 import type { CallToolResult } from "@modelcontextprotocol/server";
-import { priceMicros, type PaymentStep } from "./pay.ts";
+import { priceMicros, type PaymentStep, type PayOutcome } from "./pay.ts";
 
 // Payments refunds a paid order nobody redeemed after 30 minutes
 export const paidOrderTtlMs = 30 * 60_000;
@@ -12,6 +12,19 @@ export type UnpaidOutcome = "timeout" | "expired" | "closed" | "unknown_order";
 
 const states: readonly string[] = ["unpaid", "settling", "paid", "expired", "refunded", "review"];
 
+// Windows are whole 10-minute blocks, and a package id's own number may name something else
+const windowBlock = 10;
+
+// The paid window is part of a start's terms, the package's own when minutes is absent or up to 10
+function windowPart(minutes: unknown): string {
+    if (minutes === undefined) return "";
+    // A value that is not a number buys nothing the bridge can name, so it keeps a key of its own
+    if (typeof minutes !== "number" || !Number.isFinite(minutes)) {
+        return `\0raw ${typeof minutes === "number" ? String(minutes) : JSON.stringify(minutes)}`;
+    }
+    return minutes <= windowBlock ? "" : `\0${Math.ceil(minutes / windowBlock) * windowBlock}`;
+}
+
 export function orderKey(tool: string, args: Record<string, unknown>): string | null {
     const { handle, packageId } = args;
     if (tool === "bugnet_x402_budget") {
@@ -22,7 +35,7 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
             : null;
     }
     if (typeof packageId !== "string") return null;
-    if (tool === "bugnet_start") return `start\0${packageId}`;
+    if (tool === "bugnet_start") return `start\0${packageId}${windowPart(args.minutes)}`;
     if (tool === "bugnet_extend" && typeof handle === "string") {
         return `extend\0${handle}\0${packageId}`;
     }
@@ -30,18 +43,34 @@ export function orderKey(tool: string, args: Record<string, unknown>): string | 
 }
 
 interface Entry {
-    key: string | null;
+    // A start is held under the key its own arguments give and the window the gateway names
+    keys: readonly string[];
     step: PaymentStep;
     state: "seen" | "paying" | "paid" | "unknown";
     tried: boolean;
     // The order's pay link was opened for the user, so it stays payable there
     link: boolean;
+    // The bridge opened the pay page in the browser
+    opened: boolean;
     at: number;
 }
+
+export interface OrderTerms {
+    micros: number;
+    // Null when the order's minutes could not be read
+    minutes: number | null;
+}
+
+// A start order is redeemed well within this, so ownership is kept no longer
+const ownTtlMs = 2 * 3_600_000;
 
 export class PaidOrders {
     private readonly entries = new Map<string, Entry>();
     private readonly flights = new Map<string, Promise<unknown>>();
+    // Start orders the gateway opened for this bridge's own calls, the only ones it may adopt
+    private readonly ownOrders = new Map<string, number>();
+    // What each relayed order costs and buys, kept after its hold so a payment by hand is counted
+    private readonly orderTerms = new Map<string, OrderTerms & { at: number }>();
     private readonly now: () => number;
 
     constructor(now: () => number) {
@@ -55,15 +84,16 @@ export class PaidOrders {
         }
     }
 
-    see(key: string | null, step: PaymentStep): void {
+    see(key: string | null, step: PaymentStep, alias: string | null = null): void {
         this.sweep();
         const e = this.entries.get(step.orderId);
         this.entries.set(step.orderId, {
-            key,
+            keys: [key, alias].filter((k): k is string => k !== null),
             step,
             state: e?.state ?? "seen",
             tried: e?.tried ?? false,
             link: e?.link ?? false,
+            opened: e?.opened ?? false,
             at: this.now(),
         });
     }
@@ -83,11 +113,14 @@ export class PaidOrders {
     }
 
     // A pay in flight is held too, so a retry waits for it instead of opening a second order
-    heldFor(key: string): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
+    heldFor(
+        key: string,
+        accept: (orderId: string) => boolean = () => true,
+    ): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
         this.sweep();
         let best: Entry | undefined;
         for (const e of this.entries.values()) {
-            if (e.key !== key || e.state === "seen") continue;
+            if (!e.keys.includes(key) || e.state === "seen" || !accept(e.step.orderId)) continue;
             if (!best || e.at >= best.at) best = e;
         }
         return best && { ...best.step, state: best.state as "paying" | "paid" | "unknown" };
@@ -100,7 +133,7 @@ export class PaidOrders {
     ): (PaymentStep & { state: "paying" | "paid" | "unknown" }) | undefined {
         this.sweep();
         const e = this.entries.get(orderId);
-        if (!e || e.key !== key || e.state === "seen") return undefined;
+        if (!e || !e.keys.includes(key) || e.state === "seen") return undefined;
         return { ...e.step, state: e.state };
     }
 
@@ -114,15 +147,27 @@ export class PaidOrders {
         return { ...e.step, state: e.state };
     }
 
-    // Marks the order as being paid, with the one pay promise every waiting call shares
-    markPaying(orderId: string, flight: Promise<unknown>): void {
+    // Marks the order paid or watched with one shared promise, never over another call's live one
+    markPaying(orderId: string, flight: Promise<unknown>, own?: Promise<unknown>): boolean {
         this.sweep();
         const e = this.entries.get(orderId);
-        if (!e) return;
+        if (!e) return false;
+        if (e.state === "paying" && this.flights.get(orderId) !== own) return false;
         e.state = "paying";
-        e.tried = true;
         e.at = this.now();
         this.flights.set(orderId, flight);
+        return true;
+    }
+
+    // The flight of a call that is paying or watching the order now
+    busy(orderId: string): Promise<unknown> | undefined {
+        return this.entries.get(orderId)?.state === "paying"
+            ? this.flights.get(orderId)
+            : undefined;
+    }
+
+    stateOf(orderId: string): Entry["state"] | undefined {
+        return this.entries.get(orderId)?.state;
     }
 
     linkOpened(orderId: string): boolean {
@@ -143,6 +188,14 @@ export class PaidOrders {
         if (e.state === "paying") return;
         e.state = "unknown";
         e.at = this.now();
+    }
+
+    // True only the first time, so the pay page opens once per order
+    firstOpen(orderId: string): boolean {
+        const e = this.entries.get(orderId);
+        if (!e || e.opened) return false;
+        e.opened = true;
+        return true;
     }
 
     flight(orderId: string): Promise<unknown> | undefined {
@@ -170,6 +223,115 @@ export class PaidOrders {
         const e = this.entries.get(orderId);
         if (e) e.tried = true;
     }
+
+    // Every hold under a key with this prefix, so all of a sandbox's extensions are seen at once
+    holdsWith(
+        prefix: string,
+    ): (PaymentStep & { state: Entry["state"]; tried: boolean; link: boolean; key: string })[] {
+        this.sweep();
+        const out = [];
+        for (const e of this.entries.values()) {
+            const key = e.keys.find((k) => k.startsWith(prefix));
+            if (key === undefined || e.state === "seen") continue;
+            out.push({ ...e.step, state: e.state, tried: e.tried, link: e.link, key });
+        }
+        return out;
+    }
+
+    markOwn(orderId: string): void {
+        this.ownOrders.set(orderId, this.now());
+    }
+
+    isOwn(orderId: string): boolean {
+        this.pruneOwn();
+        return this.ownOrders.has(orderId);
+    }
+
+    noteTerms(orderId: string, terms: OrderTerms): void {
+        this.orderTerms.set(orderId, { ...terms, at: this.now() });
+    }
+
+    terms(orderId: string): OrderTerms | undefined {
+        this.pruneOwn();
+        return this.orderTerms.get(orderId);
+    }
+
+    private pruneOwn(): void {
+        const t = this.now();
+        for (const [id, at] of this.ownOrders) if (t >= at + ownTtlMs) this.ownOrders.delete(id);
+        for (const [id, e] of this.orderTerms) if (t >= e.at + ownTtlMs) this.orderTerms.delete(id);
+    }
+}
+
+export function spentOutcome(outcome: PayOutcome): boolean {
+    return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
+}
+
+// Every unpaid outcome keeps the order held, on its link unless Payments called the order spent
+export function recordPay(orders: PaidOrders, orderId: string, outcome: PayOutcome): void {
+    if (outcome.kind === "paid") return orders.markPaid(orderId, "paid");
+    orders.markPaid(orderId, "unknown");
+    if (!spentOutcome(outcome)) orders.markLink(orderId);
+}
+
+export type UnsureRead =
+    "paid" | "unpaid" | "settling" | "review" | "unread" | "expired" | "unknown_order" | "refunded";
+
+// The hold stays unless the order can no longer be paid
+export async function readUnsure(
+    orders: PaidOrders,
+    status: (orderId: string, signal: AbortSignal) => Promise<PublicOrderState | null>,
+    orderId: string,
+    signal: AbortSignal,
+): Promise<UnsureRead> {
+    const state = await status(orderId, signal).catch(() => "?" as const);
+    if (state === "?") return "unread";
+    if (state === "paid" || state === "unpaid" || state === "settling") return state;
+    // A payment under manual review may still land, so the hold stays
+    if (state === "review") {
+        orders.markPaid(orderId, "unknown");
+        return "review";
+    }
+    orders.forget(orderId);
+    return state === null ? "unknown_order" : state;
+}
+
+// The order's state with its deadline and Payments' clock, when the page gives them
+export interface OrderRead {
+    state: PublicOrderState;
+    expiresAt?: number;
+    now?: number;
+}
+
+export async function orderRead(
+    origin: string,
+    orderId: string,
+    signal: AbortSignal,
+    fetchFn: typeof fetch = fetch,
+): Promise<OrderRead | null> {
+    const res = await fetchFn(`${origin}/o/${encodeURIComponent(orderId)}/status`, {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(statusTimeoutMs)]),
+    });
+    if (res.status === 404) return null;
+    if (res.status === 200) {
+        const body = (await res.json().catch(() => null)) as {
+            state?: unknown;
+            expiresAt?: unknown;
+            now?: unknown;
+        } | null;
+        if (typeof body?.state === "string" && states.includes(body.state)) {
+            const at = (v: unknown) => (typeof v === "string" ? Date.parse(v) : NaN);
+            const expiresAt = at(body.expiresAt);
+            const now = at(body.now);
+            return {
+                state: body.state as PublicOrderState,
+                ...(Number.isFinite(expiresAt) ? { expiresAt } : {}),
+                ...(Number.isFinite(now) ? { now } : {}),
+            };
+        }
+    }
+    throw new Error(`order status answered ${res.status}`);
 }
 
 export async function orderStatus(
@@ -178,18 +340,13 @@ export async function orderStatus(
     signal: AbortSignal,
     fetchFn: typeof fetch = fetch,
 ): Promise<PublicOrderState | null> {
-    const res = await fetchFn(`${origin}/o/${encodeURIComponent(orderId)}/status`, {
-        headers: { accept: "application/json" },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(statusTimeoutMs)]),
-    });
-    if (res.status === 404) return null;
-    if (res.status === 200) {
-        const body = (await res.json().catch(() => null)) as { state?: unknown } | null;
-        if (typeof body?.state === "string" && states.includes(body.state)) {
-            return body.state as PublicOrderState;
-        }
-    }
-    throw new Error(`order status answered ${res.status}`);
+    return (await orderRead(origin, orderId, signal, fetchFn))?.state ?? null;
+}
+
+// Past the deadline Payments says settling for an unpaid order too, so it is no sign of a payment
+export function lateSettling(read: OrderRead | null, now: number): boolean {
+    if (read?.state !== "settling" || read.expiresAt === undefined) return false;
+    return (read.now ?? now) >= read.expiresAt;
 }
 
 export function afterPaymentText(step: Pick<PaymentStep, "tool" | "orderId" | "claim">): string {
@@ -206,6 +363,9 @@ export function spentOrderText(step: Pick<PaymentStep, "orderId" | "claim">): st
         "it is refunded automatically, so do not pay it again."
     );
 }
+
+// A wrong claim or other terms say nothing about the order, which may be paid and still redeemable
+export const notSpent: ReadonlySet<string> = new Set(["claim_mismatch", "terms_mismatch"]);
 
 export const spentRefusals: ReadonlySet<string> = new Set([
     // The gateway's own word for an order the router refused outright, which Payments refunds
@@ -258,7 +418,11 @@ export function withAfterPayment(
     step: PaymentStep,
     spent = false,
 ): CallToolResult {
-    const line = spent ? spentOrderText(step) : afterPaymentText(step);
+    return withLine(result, spent ? spentOrderText(step) : afterPaymentText(step));
+}
+
+// Adds a line after the result's last text and its message
+export function withLine(result: CallToolResult, line: string): CallToolResult {
     const content = [...result.content];
     const at = content.map((c) => c.type).lastIndexOf("text");
     const last = content[at];

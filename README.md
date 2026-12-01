@@ -144,7 +144,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 ```json
 {
     "mcpServers": {
-        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -180,7 +180,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 ```json
 {
     "servers": {
-        "bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -190,7 +190,7 @@ To pay from the [`pay`](https://pay.sh) wallet on this computer, use the bridge 
 To pay from the [`pay`](https://pay.sh) wallet on this computer, add the bridge:
 
 ```sh
-codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.2
+codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.3
 ```
 
 Then give it more time in `~/.codex/config.toml`, since a paid call waits while you approve the payment and the first start downloads the bridge:
@@ -198,7 +198,7 @@ Then give it more time in `~/.codex/config.toml`, since a paid call waits while 
 ```toml
 [mcp_servers.bugnet]
 command = "npx"
-args = ["-y", "@bugnet/mcp@0.1.2"]
+args = ["-y", "@bugnet/mcp@0.1.3"]
 startup_timeout_sec = 30
 tool_timeout_sec = 400
 ```
@@ -242,7 +242,7 @@ entry in the file that Cascade's **Open MCP config file** opens.
 | URL       | `https://mcp.bugnet.sh/mcp`                    |
 | Transport | Streamable HTTP                                |
 | Sign-in   | None, no headers and no API key                |
-| Stdio     | `npx -y @bugnet/mcp@0.1.2`, needs Node 20.19.3 |
+| Stdio     | `npx -y @bugnet/mcp@0.1.3`, needs Node 20.19.3 |
 
 Most clients take one of these two shapes. The second runs the [bridge](#the-bridge-npx-bugnetmcp).
 
@@ -257,7 +257,7 @@ Most clients take one of these two shapes. The second runs the [bridge](#the-bri
 ```json
 {
     "mcpServers": {
-        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }
+        "bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }
     }
 }
 ```
@@ -281,11 +281,11 @@ or newer.
 
 | Client      | Setup                                                                                  |
 | ----------- | -------------------------------------------------------------------------------------- |
-| Claude Code | `claude mcp add --scope user --transport stdio bugnet -- npx -y @bugnet/mcp@0.1.2`     |
-| Codex CLI   | `codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.2`                                     |
-| Cursor      | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }`                  |
-| Devin       | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }`                  |
-| VS Code     | `"bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.2"] }` |
+| Claude Code | `claude mcp add --scope user --transport stdio bugnet -- npx -y @bugnet/mcp@0.1.3`     |
+| Codex CLI   | `codex mcp add bugnet -- npx -y @bugnet/mcp@0.1.3`                                     |
+| Cursor      | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }`                  |
+| Devin       | `"bugnet": { "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }`                  |
+| VS Code     | `"bugnet": { "type": "stdio", "command": "npx", "args": ["-y", "@bugnet/mcp@0.1.3"] }` |
 
 The bridge reads `~/.config/bugnet/mcp.toml` if it exists, or the file `--config` names.
 `--gateway URL` points it at another server. The settings file holds no secrets. Every setting
@@ -351,9 +351,13 @@ goes on by itself. This works in every client, claude.ai included.
 Desktop extension, the bridge pays the order with [`pay`](https://pay.sh) on your computer, and
 you approve each payment with Touch ID. It pays only links on `pay.bugnet.sh`, only on Solana
 mainnet, and never more than the price you approved.
-The result: one approval click plus Touch ID. Without `pay`, the payment step leads with the pay
-link, and the agent shows it to you. `bugnet_redeem` then waits for your payment, up to 10
-minutes. With `pay_link_dialog = true`, a client that can open links shows it in its own dialog.
+The result: one approval click plus Touch ID. When pay does not pay, for example after you cancel
+Touch ID, and always without `pay`, you pay the same order at its link instead, and the bridge
+says why pay did not pay. Claude Code shows the link as its own prompt, which closes by itself
+once you have paid, and the sandbox starts. Other clients get the link for the agent to show you,
+and `bugnet_redeem` then waits for your payment, up to 10 minutes. At a Mac desktop the bridge
+also opens the pay page in your browser, unless you set `pay_open_browser = false`. The
+[bridge README](packages/bridge/README.md#when-pay-does-not-pay) has the details.
 
 **Unpaid and unused orders.** An unpaid order expires after 15 minutes, and nothing is charged. A
 paid order that starts no sandbox within 30 minutes is refunded.

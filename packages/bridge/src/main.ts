@@ -1,24 +1,33 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pinnedKeys } from "@bugnet/seal";
-import { serveStdio } from "@modelcontextprotocol/server/stdio";
-import { buildBridgeServer, version } from "./bridge.ts";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { Autopay } from "./autopay.ts";
+import { buildBridgeServer, version, type BridgePay } from "./bridge.ts";
+import { payPageOpener } from "./browser.ts";
 import { type Command, ConfigError, loadCommand, paymentOrigin, usage } from "./config.ts";
+import { legacyForClaudeCode } from "./era.ts";
 import { bugnetDir, keySigner, runKeyCommand } from "./keyfile.ts";
 import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { type Log, stderrLog } from "./log.ts";
-import { orderStatus, PaidOrders } from "./orders.ts";
+import { orderRead, orderStatus, PaidOrders } from "./orders.ts";
 import { type OrderPayer, PayCli } from "./pay.ts";
 import { RemoteGateway } from "./remote.ts";
 import { runSecurity } from "./secrets/sources.ts";
 import { SpendLedger } from "./spend.ts";
+import { TaskLedger } from "./tasks.ts";
 
 type Serve = Extract<Command, { kind: "serve" }>;
 
 // The pay CLI by default; the key only when the fixed settings file says pay_signer = "key",
 // and then for x402 allowances too unless it says key_pays_allowances = false. origin is the fixed
 // file's pay_origin whenever the key signs
-function choosePayer(command: Serve, origin: string, log: Log): OrderPayer | null {
+function choosePayer(
+    command: Serve,
+    origin: string,
+    log: Log,
+    ledger: () => SpendLedger,
+): OrderPayer | null {
     const s = command.settings;
     const cli = s.pay_command
         ? new PayCli({
@@ -35,7 +44,7 @@ function choosePayer(command: Serve, origin: string, log: Log): OrderPayer | nul
         origin,
         settings: command.signer,
         signer: keySigner(command.signer.walletEnv, home, () => process.cwd(), process.env),
-        ledger: new SpendLedger({ dir: join(bugnetDir(home), "spend") }),
+        ledger: ledger(),
         log,
     });
     if (command.signer.keyPaysAllowances) {
@@ -81,9 +90,48 @@ async function main(): Promise<number> {
     if (ignored !== null) {
         log.warn("key payer ignores pay_origin from --config", { ignored, origin });
     }
-    const payer = choosePayer(command, origin, log);
+    const home = process.env.HOME;
+    // One ledger for the key signer and autopay, made only once the key signer is on
+    let spend: SpendLedger | undefined;
+    const ledger = () => (spend ??= new SpendLedger({ dir: join(bugnetDir(home), "spend") }));
+    const payer = choosePayer(command, origin, log, ledger);
     // Outlives one server, so a paid order is still held when the client reconnects
     const orders = new PaidOrders(Date.now);
+    const pay: BridgePay = {
+        origin,
+        payer,
+        pins: { payTo: command.signer.payTo, allowancePayTo: command.signer.allowancePayTo },
+        orders,
+        status: (id, signal) => orderStatus(origin, id, signal),
+        read: (id, signal) => orderRead(origin, id, signal),
+    };
+    const signer = command.signer;
+    // Outlives one server too, so a sandbox is still extended after the client reconnects
+    const autopay = signer.autopay
+        ? new Autopay({
+              settings: {
+                  taskMicros: signer.taskMicros,
+                  taskMinutes: signer.taskMinutes,
+                  maxPaymentMicros: signer.maxPaymentMicros,
+                  dailyMicros: signer.dailyMicros,
+              },
+              tasks: new TaskLedger({ dir: join(bugnetDir(home), "tasks") }),
+              spend: ledger(),
+              remote,
+              pay,
+              log,
+              now: Date.now,
+          })
+        : undefined;
+    if (autopay) {
+        log.info("autopay on", {
+            taskMicros: signer.taskMicros,
+            taskMinutes: signer.taskMinutes,
+            maxPaymentMicros: signer.maxPaymentMicros,
+            dailyMicros: signer.dailyMicros,
+        });
+    }
+    const openPayPage = payPageOpener(s.pay_open_browser, process.platform, process.env, log);
     // The instructions come from the gateway, so the bridge connects before it answers anything
     await remote.connect().catch((e: unknown) => {
         log.warn("gateway not reachable yet", { gateway: s.gateway_url, err: String(e) });
@@ -105,18 +153,14 @@ async function main(): Promise<number> {
                 now: Date.now,
                 started,
                 payLinkDialog: s.pay_link_dialog,
-                pay: {
-                    origin,
-                    payer,
-                    pins: {
-                        payTo: command.signer.payTo,
-                        allowancePayTo: command.signer.allowancePayTo,
-                    },
-                    orders,
-                    status: (id, signal) => orderStatus(origin, id, signal),
-                },
+                ...(openPayPage ? { openPayPage } : {}),
+                ...(autopay ? { autopay } : {}),
+                pay,
             }),
-        { onerror: (e) => log.warn("mcp error", { err: e.message }) },
+        {
+            transport: legacyForClaudeCode(new StdioServerTransport()),
+            onerror: (e) => log.warn("mcp error", { err: e.message }),
+        },
     );
     log.info("bridge serving", { gateway: s.gateway_url, version });
     return -1;

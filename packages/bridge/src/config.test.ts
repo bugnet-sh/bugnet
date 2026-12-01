@@ -34,7 +34,15 @@ describe("bridge settings", () => {
             pay_command: "pay",
             pay_origin: "https://pay.bugnet.sh",
             pay_link_dialog: false,
+            pay_open_browser: "auto",
         });
+    });
+
+    it("opens the pay page in auto, always or never", () => {
+        expect(parseSettings("pay_open_browser = true").pay_open_browser).toBe(true);
+        expect(parseSettings("pay_open_browser = false").pay_open_browser).toBe(false);
+        expect(parseSettings('pay_open_browser = "auto"').pay_open_browser).toBe("auto");
+        expect(() => parseSettings('pay_open_browser = "yes"')).toThrow(/pay_open_browser/);
     });
 
     it("matches config/example.toml", async () => {
@@ -170,6 +178,9 @@ describe("signer settings", () => {
             allowancePayTo: [],
             keyOrigin: "https://pay.bugnet.sh",
             walletEnv: null,
+            autopay: false,
+            taskMicros: 5_000_000,
+            taskMinutes: 240,
         });
         const cmd = loadCommand(["--config", fixed()], { HOME: join(dir, "home") });
         expect(cmd.kind === "serve" && cmd.signer.paySigner).toBe("key");
@@ -264,6 +275,90 @@ describe("signer settings", () => {
             /wallet_env is read only from/,
         );
         expect(parseSettings('wallet_env = "X"\n')).toEqual(parseSettings(""));
+    });
+
+    it("turns autopay on only with the key signer", async () => {
+        const home = join(dir, "home");
+        await write("autopay = true\n");
+        expect(() => loadSignerSettings(home)).toThrow(
+            /autopay: autopay pays with the key signer, set pay_signer = "key" and wallet_env/,
+        );
+        await write('autopay = true\npay_signer = "pay"\n');
+        expect(() => loadSignerSettings(home)).toThrow(/set pay_signer = "key" and wallet_env/);
+        await write('autopay = true\npay_signer = "key"\nwallet_env = "BUGNET_WALLET_KEY"\n');
+        expect(loadSignerSettings(home)).toMatchObject({
+            autopay: true,
+            taskMicros: 5_000_000,
+            taskMinutes: 240,
+            // Unset, the per-payment cap follows task_usd under autopay
+            maxPaymentMicros: 5_000_000,
+            dailyMicros: 5_000_000,
+        });
+    });
+
+    it("reads task_usd and task_hours within their ceilings", async () => {
+        const home = join(dir, "home");
+        await write('autopay = true\npay_signer = "key"\ntask_usd = 2.5\ntask_hours = 1.5\n');
+        expect(loadSignerSettings(home)).toMatchObject({
+            taskMicros: 2_500_000,
+            taskMinutes: 90,
+            maxPaymentMicros: 2_500_000,
+        });
+        await write('autopay = true\npay_signer = "key"\ntask_usd = 50\nmax_payment_usd = 0.5\n');
+        expect(loadSignerSettings(home)).toMatchObject({
+            taskMicros: 50_000_000,
+            maxPaymentMicros: 500_000,
+        });
+        // The per-payment ceiling still holds when task_usd is above it
+        await write('autopay = true\npay_signer = "key"\ntask_usd = 50\n');
+        expect(loadSignerSettings(home).maxPaymentMicros).toBe(20_000_000);
+        await write('autopay = true\npay_signer = "key"\ntask_usd = 100\ntask_hours = 24\n');
+        expect(loadSignerSettings(home)).toMatchObject({
+            taskMicros: 100_000_000,
+            taskMinutes: 1440,
+        });
+        for (const [bad, key] of [
+            ["task_usd = 101", "task_usd"],
+            ["task_usd = 0", "task_usd"],
+            ["task_usd = -1", "task_usd"],
+            ['task_usd = "5"', "task_usd"],
+            ["task_hours = 25", "task_hours"],
+            ["task_hours = 0", "task_hours"],
+            ["autopay = 1", "autopay"],
+        ] as const) {
+            await write(`pay_signer = "key"\n${bad}\n`);
+            expect(() => loadSignerSettings(home), bad).toThrow(new RegExp(key));
+        }
+        // Without autopay the task settings change nothing
+        await write('pay_signer = "key"\ntask_usd = 2\n');
+        expect(loadSignerSettings(home)).toMatchObject({
+            autopay: false,
+            maxPaymentMicros: 1_000_000,
+        });
+    });
+
+    it("floors task_hours to whole minutes, so a cap never rounds up", async () => {
+        const home = join(dir, "home");
+        // 0.33 h is 19.8 min, so a second 10-minute block must not fit
+        await write('autopay = true\npay_signer = "key"\ntask_hours = 0.33\n');
+        expect(loadSignerSettings(home).taskMinutes).toBe(19);
+        await write('autopay = true\npay_signer = "key"\ntask_hours = 0.0166\n');
+        expect(() => loadSignerSettings(home)).toThrow(/task_hours: at least one minute/);
+    });
+
+    it("reads the autopay settings only from the fixed file", async () => {
+        const home = join(dir, "home");
+        const other = join(dir, "other.toml");
+        for (const line of ["autopay = true", "task_usd = 2", "task_hours = 1"]) {
+            await writeFile(other, `${line}\n`);
+            const key = line.split(" ")[0]!;
+            expect(() => loadCommand(["--config", other], { HOME: home }), line).toThrow(
+                new RegExp(`${key} is read only from`),
+            );
+            expect(parseSettings(`${line}\n`)).toEqual(parseSettings(""));
+        }
+        await write("task_hours = 2\n", 0o620);
+        expect(() => loadSignerSettings(home)).toThrow(/not writable by group/);
     });
 
     it("refuses the fixed file only from a working folder strictly below HOME that holds it", async () => {

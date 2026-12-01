@@ -237,12 +237,17 @@ export function routeAllowances(
     other: OrderPayer | null,
     keyPaysAllowances: boolean,
 ): OrderPayer {
+    const keyPays = (step: PaymentStep) => keyPaysAllowances || !isAllowanceStep(step);
     return {
-        pay(step, maxMicros, onProgress) {
+        asksPerson(step) {
+            if (keyPays(step)) return key.asksPerson?.(step) ?? true;
+            return other?.asksPerson?.(step) ?? false;
+        },
+        pay(step, maxMicros, onProgress, opts) {
             if (keyPaysAllowances || !isAllowanceStep(step)) {
-                return key.pay(step, maxMicros, onProgress);
+                return key.pay(step, maxMicros, onProgress, opts);
             }
-            if (other) return other.pay(step, maxMicros, onProgress);
+            if (other) return other.pay(step, maxMicros, onProgress, opts);
             return Promise.resolve({ kind: "unavailable", reason: "key_allowance" });
         },
     };
@@ -266,6 +271,11 @@ export class KeyPayer implements OrderPayer {
         this.opts = opts;
     }
 
+    // The key signs at once and never waits for a person
+    asksPerson(): boolean {
+        return false;
+    }
+
     async pay(step: PaymentStep, maxMicros: number): Promise<PayOutcome> {
         const { log } = this.opts;
         log.info("key pay started", { orderId: step.orderId });
@@ -275,7 +285,7 @@ export class KeyPayer implements OrderPayer {
             outcome: outcome.kind,
             ...("reason" in outcome ? { reason: outcome.reason } : {}),
         });
-        return outcome;
+        return outcome.kind === "unknown" ? { kind: "unknown", by: "key" } : outcome;
     }
 
     private async attempt(step: PaymentStep, maxMicros: number): Promise<PayOutcome> {
@@ -307,7 +317,8 @@ export class KeyPayer implements OrderPayer {
         if (first.status === 200) return { kind: "paid" };
         // Settling: the bridge rereads the order's status and redeems once it is paid
         if (first.status === 202) return { kind: "unknown" };
-        if (first.status === 429 || first.status >= 500) return unavailable("busy");
+        // Nothing is signed yet, unlike a busy submit, which may have moved money
+        if (first.status === 429 || first.status >= 500) return unavailable("unreachable");
         if (first.status !== 402) return { kind: "declined", reason: await reasonOf(first) };
         const challenge = decodeChallenge(first.headers.get("PAYMENT-REQUIRED"));
         if (challenge === null) return declined("challenge");

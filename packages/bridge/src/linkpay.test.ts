@@ -10,7 +10,10 @@ import {
     showLinkResult,
     paymentStepResult,
     pollForMs,
+    payLine,
+    promptMessage,
     readLinkState,
+    redeemLaterResult,
     waitPaid,
 } from "./linkpay.ts";
 import type { PublicOrderState } from "./orders.ts";
@@ -171,7 +174,8 @@ it("stops when the client gives up", async () => {
 
 it("leads with the link, so a client shows it even when the agent does not", () => {
     const first = (paymentStepResult(step).content?.[0] as { text: string }).text.split("\n")[0];
-    expect(first).toBe(`Pay ${usdText(step.amountMicros)} USDC at ${step.payUrl}`);
+    expect(first).toBe(`Pay ${usdText(step.amountMicros)} USDC here: ${step.payUrl}`);
+    expect(payLine(step)).toBe(first);
     const back = showLinkResult(step);
     expect((back.content?.[0] as { text: string }).text.split("\n")[0]).toBe(first);
     expect(back.structuredContent).toEqual(
@@ -183,11 +187,11 @@ it("rebuilds the payment step as the gateway words it", () => {
     const quoteId = "q2.abc";
     const r = paymentStepResult(step, quoteId);
     const guide =
-        `Pay ${usdText(step.amountMicros)} USDC at ${step.payUrl}\n` +
-        "Payment required for order ord_abcdefghijklmnopqrstuvwxyz. Next: put this link in " +
-        "your reply to the user now, for paying in their browser with a Solana wallet holding " +
-        `USDC: ${step.payUrl}. Then, in the same turn and without waiting for the user, call ` +
-        "bugnet_redeem with orderId and claim " +
+        `Pay ${usdText(step.amountMicros)} USDC here: ${step.payUrl}\n` +
+        "Payment required for order ord_abcdefghijklmnopqrstuvwxyz. Next: write the line " +
+        `"Pay $0.05 USDC here: ${step.payUrl}" in your reply to the user before your next tool ` +
+        "call, so they can pay in their browser with a Solana wallet holding USDC. Then, in the " +
+        "same turn and without waiting for the user, call bugnet_redeem with orderId and claim " +
         `(orderId "${step.orderId}", claim "${step.claim}", quoteId "q2.abc"). It waits for the ` +
         "payment and goes on once it lands; if it answers that the order is not paid yet, call " +
         "it again, for up to 10 minutes. Calling bugnet_start again without this orderId opens a " +
@@ -244,4 +248,51 @@ it("ends as a timeout after 240 reads even when the clock never moves", async ()
     );
     expect(out).toBe("timeout");
     expect(reads).toBe(240);
+});
+
+it("puts why the wallet did not pay above the link", () => {
+    const why = "The wallet on this computer did not pay: pay could not be started.";
+    const r = paymentStepResult(step, "q", [why]);
+    const text = (r.content[0] as { text: string }).text;
+    expect(text.split("\n").slice(0, 2)).toEqual([why, payLine(step)]);
+    expect(text).toBe(
+        `${why}\n${(paymentStepResult(step, "q").content[0] as { text: string }).text}`,
+    );
+    expect((r.structuredContent as { message: string }).message).toBe(text);
+});
+
+it("words the pay prompt by what the payment buys", () => {
+    expect(promptMessage(step)).toBe("Pay $0.05 USDC to start your Bugnet sandbox");
+    expect(promptMessage({ ...step, tool: "bugnet_extend" })).toBe(
+        "Pay $0.05 USDC to add time to your Bugnet sandbox",
+    );
+    expect(promptMessage({ ...step, tool: "bugnet_x402_budget", amountMicros: 5_003_000 })).toBe(
+        "Pay $5.003 USDC for your Bugnet sandbox's paid API calls",
+    );
+    expect(
+        promptMessage(step, "The wallet on this computer did not pay: pay could not be started."),
+    ).toBe(
+        "The wallet on this computer did not pay: pay could not be started. " +
+            "Pay $0.05 USDC to start your Bugnet sandbox",
+    );
+});
+
+it("tells the agent a payment may be on its way, never to pay again", () => {
+    const named = `(orderId "${step.orderId}", claim "${step.claim}", quoteId "q")`;
+    const tail =
+        `Call bugnet_redeem with orderId and claim ${named}. ` +
+        "It waits for the payment and goes on once it lands.";
+    expect((redeemLaterResult(step, "q", "settling").content[0] as { text: string }).text).toBe(
+        `A payment for order ${step.orderId} is settling now, so the user must not pay again. ` +
+            tail,
+    );
+    const unread = redeemLaterResult(step, "q", "unread");
+    expect((unread.content[0] as { text: string }).text).toBe(
+        `Bugnet could not read the payment page of order ${step.orderId} just now, so the user ` +
+            `must not pay again before it is checked. ${tail}`,
+    );
+    expect(unread).toMatchObject({
+        isError: true,
+        structuredContent: { orderId: step.orderId, claim: step.claim, quoteId: "q" },
+    });
 });

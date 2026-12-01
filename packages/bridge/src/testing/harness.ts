@@ -26,6 +26,7 @@ import { Client, type ElicitResult } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { buildBridgeServer, type BridgeDeps, type BridgePay } from "../bridge.ts";
+import { legacyForClaudeCode } from "../era.ts";
 import { stderrLog, type Log } from "../log.ts";
 import { PaidOrders, type PublicOrderState } from "../orders.ts";
 import type { OrderPayer, PayOutcome, PaymentStep } from "../pay.ts";
@@ -269,8 +270,14 @@ export interface BridgeSetup {
     era?: "legacy" | "modern";
     // Leave out to connect a client that cannot elicit
     elicit?: Elicit;
-    // Declares url mode too, and answers a request to open a link
-    elicitUrl?: (url: string, message: string) => ElicitResult | Promise<ElicitResult>;
+    // Declares url mode too, and answers a request to open a link until the bridge cancels it
+    elicitUrl?: (
+        url: string,
+        message: string,
+        signal: AbortSignal,
+    ) => ElicitResult | Promise<ElicitResult>;
+    // The client's name, and claude-code makes the client probe for 2026 first as Claude Code does
+    clientName?: string;
     deps?: Partial<BridgeDeps>;
 }
 
@@ -280,6 +287,9 @@ export interface ConnectedBridge {
     lines: string[];
     prompts: string[];
     urls: string[];
+    // The elicitationId of each URL prompt, and of each completion notice the bridge sent
+    promptIds: string[];
+    completed: string[];
     close(): Promise<void>;
 }
 
@@ -307,13 +317,18 @@ export async function connectBridge(setup: BridgeSetup): Promise<ConnectedBridge
         ...setup.deps,
     };
     const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
-    const handle = serveStdio(() => buildBridgeServer(deps), { transport: serverSide });
+    const handle = serveStdio(() => buildBridgeServer(deps), {
+        transport: legacyForClaudeCode(serverSide),
+    });
     const prompts: string[] = [];
     const urls: string[] = [];
+    const promptIds: string[] = [];
+    const completed: string[] = [];
+    const probes = setup.era === "modern" || setup.clientName === "claude-code";
     const client = new Client(
-        { name: "test", version: "0" },
+        { name: setup.clientName ?? "test", version: "0" },
         {
-            ...(setup.era === "modern" ? { versionNegotiation: { mode: "auto" as const } } : {}),
+            ...(probes ? { versionNegotiation: { mode: "auto" as const } } : {}),
             ...(setup.elicitUrl
                 ? { capabilities: { elicitation: { form: {}, url: {} } } }
                 : setup.elicit
@@ -323,14 +338,25 @@ export async function connectBridge(setup: BridgeSetup): Promise<ConnectedBridge
     );
     const { elicit, elicitUrl } = setup;
     if (elicit || elicitUrl) {
-        client.setRequestHandler("elicitation/create", async (req) => {
-            const params = req.params as { message: string; mode?: string; url?: string };
+        client.setRequestHandler("elicitation/create", async (req, ctx) => {
+            const params = req.params as {
+                message: string;
+                mode?: string;
+                url?: string;
+                elicitationId?: string;
+            };
             prompts.push(params.message);
             if (params.mode === "url") {
                 urls.push(params.url!);
-                return elicitUrl ? elicitUrl(params.url!, params.message) : { action: "decline" };
+                if (params.elicitationId !== undefined) promptIds.push(params.elicitationId);
+                return elicitUrl
+                    ? elicitUrl(params.url!, params.message, ctx.mcpReq.signal)
+                    : { action: "decline" };
             }
             return elicit ? elicit(params.message) : { action: "decline" };
+        });
+        client.setNotificationHandler("notifications/elicitation/complete", (n) => {
+            completed.push(n.params.elicitationId);
         });
     }
     await client.connect(clientSide);
@@ -340,6 +366,8 @@ export async function connectBridge(setup: BridgeSetup): Promise<ConnectedBridge
         lines,
         prompts,
         urls,
+        promptIds,
+        completed,
         close: async () => {
             await client.close();
             await handle.close();

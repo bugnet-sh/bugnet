@@ -60,8 +60,10 @@ const settingsSchema = z
         secrets_timeout: duration.prefault("30s"),
         pay_command: z.string().max(4096).default("pay"),
         pay_origin: payOrigin,
-        // The client's URL dialog waits for a click, so by default the agent shows the link
+        // Only 2026 clients read it, as 2025 ones that take URL prompts get the closing prompt
         pay_link_dialog: z.boolean().default(false),
+        // After this computer's wallet did not pay, auto opens the pay page on a Mac desktop
+        pay_open_browser: z.union([z.literal("auto"), z.boolean()]).default("auto"),
     })
     .strict();
 
@@ -95,6 +97,9 @@ const signerKeys = [
     "key_pays_allowances",
     "allowance_pay_to",
     "wallet_env",
+    "autopay",
+    "task_usd",
+    "task_hours",
 ];
 
 function withoutSignerKeys(doc: Record<string, unknown>): Record<string, unknown> {
@@ -108,6 +113,7 @@ export function parseSettings(text: string, source = "settings"): Settings {
 // Compiled in: the settings file can only lower them
 export const paymentCeilingUsd = 20;
 export const dailyCeilingUsd = 100;
+export const taskHoursCeiling = 24;
 
 const pinned = z
     .array(z.string().refine((s): boolean => isAddress(s), "a Solana address"))
@@ -117,7 +123,8 @@ const pinned = z
 const signerSchema = z
     .object({
         pay_signer: z.enum(["key", "pay"]).default("pay"),
-        max_payment_usd: z.number().positive().max(paymentCeilingUsd).default(1),
+        // Left unset, it is 1, or task_usd under autopay
+        max_payment_usd: z.number().positive().max(paymentCeilingUsd).optional(),
         daily_usd: z.number().positive().max(dailyCeilingUsd).default(5),
         pay_to: pinned,
         fee_payer: pinned,
@@ -131,14 +138,31 @@ const signerSchema = z
             .string()
             .regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "a variable name such as BUGNET_WALLET_KEY")
             .optional(),
+        // Pays starts, extensions and allowances with no approval prompt, within the task caps
+        autopay: z.boolean().default(false),
+        task_usd: z.number().positive().max(dailyCeilingUsd).default(5),
+        // Whole minutes, floored so the cap never rounds up
+        task_hours: z
+            .number()
+            .positive()
+            .max(taskHoursCeiling)
+            .refine((h) => Math.floor(h * 60) >= 1, "at least one minute")
+            .default(4),
     })
     .refine((s) => !s.pay_to.some((a) => s.allowance_pay_to.includes(a)), {
         path: ["allowance_pay_to"],
         message: "must not repeat a pay_to wallet",
     })
+    .refine((s) => !s.autopay || s.pay_signer === "key", {
+        path: ["autopay"],
+        message: 'autopay pays with the key signer, set pay_signer = "key" and wallet_env',
+    })
     .transform((s) => ({
         paySigner: s.pay_signer,
-        maxPaymentMicros: Math.round(s.max_payment_usd * 1_000_000),
+        maxPaymentMicros: Math.round(
+            (s.max_payment_usd ?? (s.autopay ? Math.min(s.task_usd, paymentCeilingUsd) : 1)) *
+                1_000_000,
+        ),
         dailyMicros: Math.round(s.daily_usd * 1_000_000),
         payTo: s.pay_to,
         feePayer: s.fee_payer,
@@ -146,6 +170,9 @@ const signerSchema = z
         allowancePayTo: s.allowance_pay_to,
         keyOrigin: s.pay_origin,
         walletEnv: s.wallet_env ?? null,
+        autopay: s.autopay,
+        taskMicros: Math.round(s.task_usd * 1_000_000),
+        taskMinutes: Math.floor(s.task_hours * 60),
     }));
 
 export type SignerSettings = z.infer<typeof signerSchema>;

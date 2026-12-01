@@ -130,6 +130,19 @@ export function isAllowanceOrder(
     return typeof payTo === "string" && pins.allowancePayTo.includes(payTo);
 }
 
+// Which part of the link is not the order's own page on the pay origin, or null when none is
+export function payLinkRefusal(
+    step: Pick<PaymentStep, "orderId" | "payUrl">,
+    origin: string,
+): "origin" | "path" | null {
+    const url = new URL(step.payUrl);
+    if (url.origin !== origin || url.username !== "" || url.password !== "") return "origin";
+    if (url.pathname !== `/o/${step.orderId}` || url.search !== "" || url.hash !== "") {
+        return "path";
+    }
+    return null;
+}
+
 // Returns the first check that fails, in the order origin, path, memo, pay_to, price. An
 // allowance pays Bugnet's allowance wallet, so pay_to never pins it; allowance_pay_to does when set
 export function payRefusal(
@@ -140,11 +153,8 @@ export function payRefusal(
     pins: PayPins = { payTo: [], allowancePayTo: [] },
     allowance = false,
 ): string | null {
-    const url = new URL(step.payUrl);
-    if (url.origin !== origin || url.username !== "" || url.password !== "") return "origin";
-    if (url.pathname !== `/o/${step.orderId}` || url.search !== "" || url.hash !== "") {
-        return "path";
-    }
+    const link = payLinkRefusal(step, origin);
+    if (link !== null) return link;
     const offer = required.accepts[0] as
         { extra?: { memo?: unknown }; payTo?: unknown } | undefined;
     if (offer?.extra?.memo !== step.orderId) return "memo";
@@ -191,10 +201,29 @@ export type PayOutcome =
     | { kind: "paid" }
     | { kind: "declined"; reason: string }
     | { kind: "unavailable"; reason: string }
-    | { kind: "unknown" };
+    // by names the payer, since only pay asks for Touch ID
+    | { kind: "unknown"; by?: "pay" | "key" };
+
+export interface PayOptions {
+    // Ends pay's wait early, so an order with a short life still has time for its pay link
+    timeoutMs?: number;
+}
+
+// An x402 order lives 5 minutes unless the step says otherwise
+export const allowanceLifeMs = 5 * 60_000;
+// Room left for the pay link after pay gave up, and the least time Touch ID needs
+export const linkRoomMs = 2 * 60_000;
+export const minPayWaitMs = 60_000;
 
 export interface OrderPayer {
-    pay(step: PaymentStep, maxMicros: number, onProgress: () => void): Promise<PayOutcome>;
+    // True when paying this step waits for a person, as Touch ID does, absent counts as true
+    asksPerson?(step: PaymentStep): boolean;
+    pay(
+        step: PaymentStep,
+        maxMicros: number,
+        onProgress: () => void,
+        opts?: PayOptions,
+    ): Promise<PayOutcome>;
 }
 
 export interface PayCliOptions {
@@ -203,6 +232,8 @@ export interface PayCliOptions {
     env: NodeJS.ProcessEnv;
     // The variable named by wallet_env, kept out of pay's environment
     walletEnv?: string | null;
+    // The clock pay's one wait is measured on, replaced in tests
+    now?: () => number;
     log: Log;
     timeoutMs?: number;
     progressMs?: number;
@@ -216,13 +247,30 @@ export class PayCli implements OrderPayer {
         this.opts = opts;
     }
 
-    async pay(step: PaymentStep, maxMicros: number, onProgress: () => void): Promise<PayOutcome> {
+    asksPerson(): boolean {
+        return true;
+    }
+
+    async pay(
+        step: PaymentStep,
+        maxMicros: number,
+        onProgress: () => void,
+        opts: PayOptions = {},
+    ): Promise<PayOutcome> {
         const { log } = this.opts;
+        const now = this.opts.now ?? Date.now;
         log.info("pay started", { orderId: step.orderId });
-        let answer = await this.attempt(step, payArgs(this.opts.origin, maxMicros), onProgress);
+        // One end for every attempt, start-up included, so the retry never adds a second wait
+        const end = now() + (opts.timeoutMs ?? this.opts.timeoutMs ?? payTimeoutMs);
+        const args = payArgs(this.opts.origin, maxMicros);
+        let answer = await this.attempt(step, args, onProgress, end);
         if (answer.text !== null && networkBug.test(answer.text)) {
-            log.info("pay retried without its limits", { orderId: step.orderId });
-            answer = await this.attempt(step, ["mcp"], onProgress);
+            if (end - now() < minPayWaitMs) {
+                log.info("pay not retried, too little time", { orderId: step.orderId });
+            } else {
+                log.info("pay retried without its limits", { orderId: step.orderId });
+                answer = await this.attempt(step, ["mcp"], onProgress, end);
+            }
         }
         const outcome = answer.outcome;
         log.info("pay finished", {
@@ -230,7 +278,7 @@ export class PayCli implements OrderPayer {
             outcome: outcome.kind,
             ...(outcome.kind === "unavailable" ? { reason: outcome.reason } : {}),
         });
-        return outcome;
+        return outcome.kind === "unknown" ? { kind: "unknown", by: "pay" } : outcome;
     }
 
     // One pay process, its outcome, and its curl text when it answered
@@ -238,7 +286,9 @@ export class PayCli implements OrderPayer {
         step: PaymentStep,
         args: string[],
         onProgress: () => void,
+        end: number,
     ): Promise<{ outcome: PayOutcome; text: string | null }> {
+        const left = () => end - (this.opts.now ?? Date.now)();
         const transport = new StdioClientTransport({
             command: this.opts.command,
             args,
@@ -254,13 +304,16 @@ export class PayCli implements OrderPayer {
         );
         let ticker: NodeJS.Timeout | undefined;
         try {
-            const tool = await this.start(client, transport);
+            const tool = await this.start(client, transport, left);
             if (typeof tool !== "string") return { outcome: tool, text: null };
+            // pay was never asked to pay, so nothing can have moved
+            if (left() <= 0)
+                return { outcome: { kind: "unavailable", reason: "start" }, text: null };
             ticker = setInterval(onProgress, this.opts.progressMs ?? progressEveryMs);
             try {
                 const res = await client.callTool(
                     { name: tool, arguments: { url: step.payUrl } },
-                    { timeout: this.opts.timeoutMs ?? payTimeoutMs },
+                    { timeout: left() },
                 );
                 const text = (res.content as { type: string; text?: string }[])
                     .map((c) => (c.type === "text" ? (c.text ?? "") : ""))
@@ -279,10 +332,12 @@ export class PayCli implements OrderPayer {
     private async start(
         client: Client,
         transport: StdioClientTransport,
+        left: () => number,
     ): Promise<string | PayOutcome> {
+        const bound = () => Math.max(1, Math.min(payStartTimeoutMs, left()));
         try {
-            await client.connect(transport, { timeout: payStartTimeoutMs });
-            const { tools } = await client.listTools(undefined, { timeout: payStartTimeoutMs });
+            await client.connect(transport, { timeout: bound() });
+            const { tools } = await client.listTools(undefined, { timeout: bound() });
             const tool =
                 tools.find((t) => t.name === "curl") ?? tools.find((t) => t.name === "pay.curl");
             if (!tool) return { kind: "unavailable", reason: "no_curl" };

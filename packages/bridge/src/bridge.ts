@@ -16,14 +16,25 @@ import {
     type InputRequiredResult,
     type ServerContext,
 } from "@modelcontextprotocol/server";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import type { PinnedKey } from "@bugnet/seal";
 import pkg from "../package.json" with { type: "json" };
+import { orderMinutes, withNotes, type Autopay } from "./autopay.ts";
 import {
     canElicitUrl,
     lostLinkText,
     linkStateOrderId,
+    payLine,
     payLinkRequest,
     paymentStepResult,
+    promptClosedText,
+    promptId,
+    promptMessage,
+    promptOpenMs,
+    promptTimeoutMs,
+    promptTimeoutText,
+    redeemArgs,
+    redeemLaterResult,
     showLinkResult,
     firstWaitMs,
     readLinkState,
@@ -31,24 +42,38 @@ import {
     type LinkOutcome,
 } from "./linkpay.ts";
 import type { Log } from "./log.ts";
+import { notPaidLine, type NotPaid } from "./notpaid.ts";
 import {
+    notSpent,
     orderKey,
+    readUnsure,
+    recordPay,
+    spentOutcome,
     spentRefusals,
     unpaidText,
     afterPaymentText,
     withAfterPayment,
-    type PaidOrders,
+    withLine,
+    PaidOrders,
+    lateSettling,
+    type OrderRead,
     type PublicOrderState,
 } from "./orders.ts";
 import {
+    allowanceLifeMs,
     isAllowanceOrder,
     isPaidTool,
+    linkRoomMs,
+    minPayWaitMs,
+    payTimeoutMs,
     maxPaymentMicros,
     paymentStep,
+    payLinkRefusal,
     payRefusal,
     priceMicros,
     type OrderPayer,
     type PayOutcome,
+    type PaidTool,
     type PaymentStep,
     type PayPins,
 } from "./pay.ts";
@@ -62,6 +87,7 @@ import {
     secretFromEnvName,
     secretFromEnvTool,
 } from "./secrets/tool.ts";
+import { handlePattern } from "./tasks.ts";
 
 // The bundle inlines it at build time, so --version and clientInfo follow every release bump
 export const version: string = pkg.version;
@@ -73,6 +99,8 @@ export interface BridgePay {
     pins?: PayPins;
     orders: PaidOrders;
     status: (orderId: string, signal: AbortSignal) => Promise<PublicOrderState | null>;
+    // The same page with its deadline, so a settling past it is not taken for a payment
+    read?: (orderId: string, signal: AbortSignal) => Promise<OrderRead | null>;
     sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -91,39 +119,54 @@ export interface BridgeDeps {
     relistMs?: number;
     // Pay links open in the client's URL dialog, which goes on only once the user answers it
     payLinkDialog?: boolean;
+    // Opens a pay link in the default browser, absent when pay_open_browser is off
+    openPayPage?: (url: string) => void;
+    // Present only with autopay on, which pays with the key signer and no approval prompt
+    autopay?: Autopay;
 }
 
 function toolError(text: string): CallToolResult {
     return { content: [{ type: "text", text }], isError: true };
 }
 
-const handlePattern = /^sbx_[a-z2-7]{26}$/;
-
 // Only a start's result names a sandbox the user paid for, a status call echoes any handle given
 function noteStarted(
     req: CallToolRequest,
     result: RemoteResult,
     started: Set<string>,
-    relayed: Set<string>,
-): void {
+    owns: (orderId: string) => boolean,
+    fresh: boolean,
+): string | null {
     const tool = req.params.name;
     if ((tool !== "bugnet_start" && tool !== "bugnet_redeem") || isInputRequiredResult(result)) {
-        return;
+        return null;
     }
     const r = result as CallToolResult;
-    const due = paymentRequired(r);
-    const orderId = (r.structuredContent as { orderId?: unknown } | undefined)?.orderId;
-    if (tool === "bugnet_start" && due && typeof orderId === "string") relayed.add(orderId);
-    // The handle follows the order, so an order or payment the agent named may be anyone's sandbox
-    const args = (req.params.arguments ?? {}) as { orderId?: unknown; payment?: unknown };
-    const own =
-        typeof args.orderId === "string"
-            ? relayed.has(args.orderId)
-            : tool === "bugnet_start" && args.orderId === undefined && args.payment === undefined;
+    // The handle follows the order redeemed, which a held or named order may make anyone's
+    const answered = (r.structuredContent as { orderId?: unknown } | undefined)?.orderId;
+    const named = (req.params.arguments as { orderId?: unknown } | undefined)?.orderId;
+    const redeemed =
+        typeof answered === "string" ? answered : typeof named === "string" ? named : null;
+    // A fresh start forwards only an order of this bridge's own, so with no order named it is ours
+    const own = redeemed === null ? fresh : owns(redeemed);
     const handle = (r.structuredContent as { handle?: unknown } | undefined)?.handle;
     if (own && !r.isError && typeof handle === "string" && handlePattern.test(handle)) {
         started.add(handle);
+        return handle;
     }
+    return null;
+}
+
+const approvalKey = "anthropic/requiresUserInteraction";
+
+// Autopay pays with no approval click, so the paid tools no longer ask the client for one
+function withoutApproval(tool: Tool): Tool {
+    if (!isPaidTool(tool.name) || tool._meta?.[approvalKey] === undefined) return tool;
+    const meta = { ...tool._meta };
+    delete meta[approvalKey];
+    const rest: Tool = { ...tool };
+    delete rest._meta;
+    return Object.keys(meta).length > 0 ? { ...rest, _meta: meta } : rest;
 }
 
 function errText(e: unknown): string {
@@ -170,13 +213,8 @@ function withoutEnvelope(result: RemoteResult): RemoteResult {
     return rest as RemoteResult;
 }
 
-const lastingRefusals: ReadonlySet<string> = new Set([
-    "payer_blocked",
-    "payer_invalid",
-    "payment_malformed",
-    "payment_replayed",
-    "payment_order_mismatch",
-]);
+// A link that fails these may not be the order's own page, so it is never shown or opened
+const linkChecks: ReadonlySet<string> = new Set(["origin", "path", "memo"]);
 
 const waitingInPay = "waiting for the payment to be approved in pay";
 
@@ -221,15 +259,14 @@ function progressFor(ctx: ServerContext): {
     return { note, relay: token === undefined ? undefined : (p) => note(p.message ?? "") };
 }
 
-// A wrong claim or other terms say nothing about the order, which may be paid and still redeemable
-const notSpent: ReadonlySet<string> = new Set(["claim_mismatch", "terms_mismatch"]);
-
 // Returns the result of the call that redeemed a paid order, dropping the order when it is spent
 function settle(
     orders: PaidOrders,
     result: RemoteResult,
     step: PaymentStep,
     signal: AbortSignal,
+    // The bridge sent the order and claim itself, so the agent may never have seen the claim
+    sent?: { quoteId: string | undefined },
 ): RemoteResult {
     if (unseen(result, signal)) return result;
     const r = result as CallToolResult;
@@ -242,7 +279,57 @@ function settle(
         orders.drop(step.orderId);
         return withAfterPayment(r, step, true);
     }
+    // Settling may be an unpaid order just past its deadline, so it is never called paid
+    if (refusal === "settling") {
+        if (!sent) return result;
+        return withLine(
+            r,
+            ` Call ${step.tool} again with orderId and claim${redeemArgs(step, sent.quoteId)} ` +
+                "once it confirms. Bugnet says if it expired unpaid.",
+        );
+    }
     return withAfterPayment(r, step);
+}
+
+// The step's deadline, else the page's on Payments' clock, else an allowance's 5-minute life
+// Settles once the call is cancelled, so a wait on another call's flight ends with it
+function cancelOf(signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+        if (signal.aborted) resolve();
+        signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+}
+
+async function orderLife(
+    pay: BridgePay,
+    sc: Record<string, unknown> | undefined,
+    orderId: string,
+    allowance: boolean,
+    now: number,
+    ctx: ServerContext,
+): Promise<number | undefined> {
+    const given = typeof sc?.expiresAt === "string" ? Date.parse(sc.expiresAt) : NaN;
+    if (Number.isFinite(given)) return given - now;
+    const signal = AbortSignal.any([ctx.mcpReq.signal, AbortSignal.timeout(10_000)]);
+    const read = await pay.read?.(orderId, signal).catch(() => null);
+    if (read?.expiresAt !== undefined) return read.expiresAt - (read.now ?? now);
+    return allowance ? allowanceLifeMs : undefined;
+}
+
+// The state, or "late" for a settling read past the order's deadline, or "?" when unreadable
+async function readOrder(
+    pay: BridgePay,
+    orderId: string,
+    signal: AbortSignal,
+    now: number,
+): Promise<PublicOrderState | "late" | "?" | null> {
+    try {
+        if (!pay.read) return await pay.status(orderId, signal);
+        const read = await pay.read(orderId, signal);
+        return lateSettling(read, now) ? "late" : (read?.state ?? null);
+    } catch {
+        return "?";
+    }
 }
 
 export function buildBridgeServer(deps: BridgeDeps): Server {
@@ -263,19 +350,38 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
     // Without the dialog the agent shows the link and bugnet_redeem waits for the payment itself
     const linkDialog = (ctx: ServerContext): boolean =>
         deps.payLinkDialog === true && canElicitUrl(clientCapabilities(ctx));
-    const linkPath = (
-        step: PaymentStep,
-        quoteId: string | undefined,
-        ctx: ServerContext,
-        orders: PaidOrders,
-    ): RemoteResult => {
-        orders.holdLink(step.orderId);
-        return linkDialog(ctx)
-            ? payLinkRequest(step, deps.now())
-            : paymentStepResult(step, quoteId);
+    // Once per order, and only a link on the pay origin at the order's own path
+    const openPage = (pay: BridgePay, step: PaymentStep): void => {
+        if (!deps.openPayPage || payLinkRefusal(step, pay.origin) !== null) return;
+        if (pay.orders.firstOpen(step.orderId)) deps.openPayPage(new URL(step.payUrl).href);
     };
-    // Orders whose payment step this bridge passed on, the only ones a start may name as its own
-    const relayed = new Set<string>();
+    // On a 2025 connection a client that takes URL prompts closes one when told the order is paid
+    const urlPrompts = (ctx: ServerContext): boolean => {
+        const version = server.getNegotiatedProtocolVersion();
+        return (
+            version !== undefined &&
+            version >= "2025-11-25" &&
+            version < "2026-07-28" &&
+            canElicitUrl(clientCapabilities(ctx))
+        );
+    };
+    // Without pay no order is held or swapped, so a fresh start's own order is kept here instead
+    const ownOrders = deps.pay?.orders ?? new PaidOrders(deps.now);
+    // Only a start that named no order and carried no payment gets an order of this bridge's own
+    const freshStart = (req: CallToolRequest, ctx: ServerContext): boolean => {
+        const args = (req.params.arguments ?? {}) as { orderId?: unknown; payment?: unknown };
+        return (
+            req.params.name === "bugnet_start" &&
+            args.orderId === undefined &&
+            args.payment === undefined &&
+            ctx.mcpReq._meta?.["x402/payment"] === undefined
+        );
+    };
+    const markOwnFrom = (result: RemoteResult): void => {
+        if (isInputRequiredResult(result)) return;
+        const id = ((result as CallToolResult).structuredContent as { orderId?: unknown })?.orderId;
+        if (typeof id === "string") ownOrders.markOwn(id);
+    };
 
     let relist: NodeJS.Timeout | undefined;
     // After a listing without the gateway's tools, keep trying and tell the client once it works
@@ -305,7 +411,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const passed = remote.filter(
             (t) => t.name !== putGrantToolName && t.name !== secretFromEnvName,
         );
-        return { tools: [...passed, secretFromEnvTool] };
+        const listed = deps.autopay ? passed.map(withoutApproval) : passed;
+        return { tools: [...listed, secretFromEnvTool] };
     });
 
     const call = (
@@ -345,16 +452,21 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     "Bugnet's gateway did not answer, a retry may work." + afterPaymentText(paid),
                 );
             }
-            return settle(orders, again, paid, ctx.mcpReq.signal);
+            return settle(orders, again, paid, ctx.mcpReq.signal, { quoteId: quoteIdOf(args) });
         };
-        // Polls the order's page until it is paid, and redeems it then
-        const waitAndRedeem = async (paid: PaymentStep, link: boolean): Promise<RemoteResult> => {
+        // Polls the order's page, keeping its hold in step with what the page says
+        const watch = (
+            paid: PaymentStep,
+            link: boolean,
+            signal: AbortSignal,
+            note: () => void,
+        ): Promise<LinkOutcome> => {
             // The hold is set inside the poll before it ends, as a pay's outcome is
             const poll = waitPaid(
                 paid.orderId,
                 { status: pay.status, ...(pay.sleep ? { sleep: pay.sleep } : {}), now: deps.now },
-                ctx.mcpReq.signal,
-                () => progress.note(`waiting for the payment at ${paid.payUrl}`),
+                signal,
+                note,
             ).then(
                 (o) => {
                     // A timeout or review may still be paid, a refunded one goes on its next read
@@ -375,11 +487,121 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 paid.orderId,
                 poll.catch(() => {}),
             );
-            const outcome: LinkOutcome = await poll;
+            return poll;
+        };
+        // Polls the order's page until it is paid, and redeems it then
+        const waitAndRedeem = async (paid: PaymentStep, link: boolean): Promise<RemoteResult> => {
+            const outcome = await watch(paid, link, ctx.mcpReq.signal, () =>
+                progress.note(`waiting for the payment at ${paid.payUrl}`),
+            );
             if (outcome === "paid") return redeemOrder(paid);
             return toolError(unpaidText(outcome, paid));
         };
-        return { redeemOrder, waitAndRedeem };
+        // Shows the link as the client's own prompt, waits for the payment and closes the prompt
+        const promptAndRedeem = async (
+            paid: PaymentStep,
+            quoteId: string | undefined,
+            why?: string,
+        ): Promise<RemoteResult> => {
+            const elicitationId = promptId(paid.orderId);
+            const lead = why === undefined ? [] : [why];
+            // Cancels the prompt request once the call is done, closing a prompt still unanswered
+            const done = new AbortController();
+            // Ends the watch once the user closed the prompt or the client could not show it
+            const closed = new AbortController();
+            let answer = "accept";
+            let accepted = false;
+            // Stops the wait for the browser fallback once the client answered the prompt
+            const answered = new AbortController();
+            // Closes the waiting dialog a client shows after the user accepted the prompt
+            const complete = () =>
+                ctx.mcpReq
+                    .notify({
+                        method: "notifications/elicitation/complete",
+                        params: { elicitationId },
+                    })
+                    .catch(() => {});
+            ctx.mcpReq
+                .elicitInput(
+                    {
+                        mode: "url",
+                        elicitationId,
+                        url: paid.payUrl,
+                        message: promptMessage(paid, why),
+                    },
+                    {
+                        signal: AbortSignal.any([ctx.mcpReq.signal, done.signal]),
+                        timeout: promptTimeoutMs,
+                    },
+                )
+                .then(
+                    (r) => r.action,
+                    () => "failed",
+                )
+                .then((a) => {
+                    answered.abort();
+                    if (a === "accept") accepted = true;
+                    if (a === "accept" || done.signal.aborted) return;
+                    answer = a;
+                    closed.abort();
+                });
+            // The browser opens only for a prompt still unanswered, since an accepted one opens it
+            if (deps.openPayPage) {
+                const pause =
+                    pay.sleep ??
+                    ((ms: number, s: AbortSignal) => sleepFor(ms, undefined, { signal: s }));
+                pause(promptOpenMs, AbortSignal.any([done.signal, answered.signal])).then(
+                    () => openPage(pay, paid),
+                    () => {},
+                );
+            }
+            let outcome: LinkOutcome | undefined;
+            try {
+                outcome = await watch(
+                    paid,
+                    true,
+                    AbortSignal.any([ctx.mcpReq.signal, closed.signal]),
+                    () => progress.note(payLine(paid)),
+                );
+            } catch (e) {
+                if (ctx.mcpReq.signal.aborted) {
+                    if (accepted) await complete();
+                    throw e;
+                }
+            } finally {
+                done.abort();
+            }
+            // The order stays held on its link, which the agent now shows the user
+            if (outcome === undefined && answer === "failed") {
+                openPage(pay, paid);
+                return paymentStepResult(paid, quoteId, lead);
+            }
+            // A payment may have landed or be settling by now, so the page is read once more
+            const last =
+                outcome === undefined || outcome === "timeout"
+                    ? await readOrder(pay, paid.orderId, ctx.mcpReq.signal, deps.now())
+                    : outcome;
+            await complete();
+            if (outcome === "paid" || last === "paid") {
+                orders.markPaid(paid.orderId, "paid");
+                return redeemOrder(paid);
+            }
+            if (last === "unpaid") {
+                const closedBy = outcome === "timeout" ? promptTimeoutText : promptClosedText;
+                return paymentStepResult(paid, quoteId, [...lead, closedBy]);
+            }
+            if (last === "settling") return redeemLaterResult(paid, quoteId, "settling");
+            if (last === "late") return redeemLaterResult(paid, quoteId, "lapsed");
+            if (last === "?") return redeemLaterResult(paid, quoteId, "unread");
+            if (last === "expired" || last === null || last === "unknown_order") {
+                orders.forget(paid.orderId);
+                return toolError(
+                    unpaidText(last === "expired" ? "expired" : "unknown_order", paid),
+                );
+            }
+            return toolError(unpaidText("closed", paid));
+        };
+        return { redeemOrder, waitAndRedeem, promptAndRedeem };
     };
 
     // Orders whose first short redeem wait is spent, so later redeems wait the full time
@@ -430,12 +652,34 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const ownPayment =
             args.payment !== undefined || ctx.mcpReq._meta?.["x402/payment"] !== undefined;
         const key = orderKey(name, args);
-        const { redeemOrder, waitAndRedeem } = redeemers(req, ctx, params, pay, progress);
+        const { redeemOrder, waitAndRedeem, promptAndRedeem } = redeemers(
+            req,
+            ctx,
+            params,
+            pay,
+            progress,
+        );
+        // An order this computer's wallet did not pay stays held on its link for the user to pay
+        const linkPath = async (step: PaymentStep, why?: NotPaid): Promise<RemoteResult> => {
+            orders.holdLink(step.orderId);
+            const line = why === undefined ? undefined : notPaidLine(why);
+            if (urlPrompts(ctx)) return promptAndRedeem(step, quoteIdOf(args), line);
+            // A 2026 dialog leaves no call running to time, so its page opens at once as well
+            openPage(pay, step);
+            if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
+            return paymentStepResult(step, quoteIdOf(args), line === undefined ? [] : [line]);
+        };
+        // A cap autopay reached is said plainly, with the link the user may still pay by hand
+        const capPath = (step: PaymentStep, lines: readonly string[]): RemoteResult => {
+            orders.holdLink(step.orderId);
+            deps.autopay?.rememberCap(step.orderId, lines);
+            return paymentStepResult(step, quoteIdOf(args), lines);
+        };
         // The same order's link again, since the user can still pay it in their browser
-        const sameLink = (held: PaymentStep): RemoteResult =>
-            linkDialog(ctx)
-                ? payLinkRequest(held, deps.now())
-                : paymentStepResult(held, quoteIdOf(args));
+        const sameLink = async (held: PaymentStep): Promise<RemoteResult> => {
+            const capped = deps.autopay?.cappedLines(held.orderId);
+            return capped ? capPath(held, capped) : linkPath(held);
+        };
         const linkReturn = ctx.mcpReq.requestState();
         if (isLinkState(linkReturn)) {
             const link = readLinkState(linkReturn, name, deps.now());
@@ -455,9 +699,12 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         }
         let held: PaymentStep | undefined;
         let forwarded = params;
+        const fresh = freshStart(req, ctx);
+        // A fresh start uses only an order this bridge opened, and a foreign one never hides it
+        const usable = (id: string): boolean => name !== "bugnet_start" || orders.isOwn(id);
         let holding =
             !ownPayment && args.orderId === undefined && key !== null
-                ? orders.heldFor(key)
+                ? orders.heldFor(key, usable)
                 : undefined;
         // A call that waited on a pay never opens an order, the held one is all it may use
         let waited = false;
@@ -469,7 +716,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 ctx.mcpReq.signal.addEventListener("abort", () => resolve(), { once: true });
             });
             if (flight) await Promise.race([flight, aborted]);
-            const after = ctx.mcpReq.signal.aborted ? undefined : orders.heldFor(key!);
+            const after = ctx.mcpReq.signal.aborted ? undefined : orders.heldFor(key!, usable);
             if (!after || after.orderId !== holding.orderId || after.state === "paying") {
                 return toolError(unpaidText("timeout", holding));
             }
@@ -479,13 +726,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (holding && holding.state !== "paying") {
             let use = holding.state === "paid";
             if (!use) {
-                const state = await pay.status(holding.orderId, ctx.mcpReq.signal).catch(() => "?");
+                const state = await readOrder(pay, holding.orderId, ctx.mcpReq.signal, deps.now());
+                // A late settling may be an unpaid order, so it is never forwarded as paid
+                if (state === "late") return redeemLaterResult(holding, quoteIdOf(args), "lapsed");
                 if (state === "?" || state === "paid" || state === "settling") use = true;
                 // A payment under manual review may still land, so no new order is opened
                 else if (state === "review") return toolError(unpaidText("closed", holding));
                 else if (waited) {
-                    // The pay may still settle, so the hold stays and nothing is created
-                    if (state === "unpaid") return toolError(unpaidText("timeout", holding));
+                    // The pay ended unpaid, so its order's link is the way to pay it
+                    if (state === "unpaid") return sameLink(holding);
                     orders.forget(holding.orderId);
                     if (state === "expired") return toolError(unpaidText("expired", holding));
                     if (state === null) return toolError(unpaidText("unknown_order", holding));
@@ -511,10 +760,13 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 : undefined;
         const mine = named?.state !== "paying" ? named : undefined;
         const settling: PaymentStep | undefined = held ?? mine;
-        if (!step) return settling ? settle(orders, result, settling, ctx.mcpReq.signal) : result;
+        // The one place an order becomes this bridge's own, the gateway having opened it for us
+        if (fresh && held === undefined) markOwnFrom(result);
+        const sent = held === undefined ? undefined : { quoteId: quoteIdOf(args) };
+        if (!step) {
+            return settling ? settle(orders, result, settling, ctx.mcpReq.signal, sent) : result;
+        }
         const paid: PaymentStep = step;
-        orders.see(key, paid);
-        if (name === "bugnet_start") relayed.add(paid.orderId);
         const confirmed = priceMicros(args.confirmPriceUsd);
         const pins = pay.pins ?? { payTo: [], allowancePayTo: [] };
         const allowance = isAllowanceOrder(name, args, result as CallToolResult, pins);
@@ -526,49 +778,131 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             pins,
             allowance,
         );
-        if (why !== null) {
-            deps.log.warn("pay link refused", { orderId: paid.orderId, why });
-            return result;
+        if (why !== null) deps.log.warn("pay link refused", { orderId: paid.orderId, why });
+        // Never kept, so a link that may not be the order's own page never replaces a held one
+        if (why !== null && linkChecks.has(why)) return result;
+        // The window the gateway says the order buys keys the hold too, so either retry finds it
+        const echoed = (result.structuredContent as { minutes?: unknown } | undefined)?.minutes;
+        const echoKey =
+            name === "bugnet_start" && key !== null && typeof echoed === "number"
+                ? orderKey(name, { ...args, minutes: echoed })
+                : null;
+        orders.see(key, paid, echoKey !== key ? echoKey : null);
+        orders.noteTerms(paid.orderId, {
+            micros: paid.amountMicros,
+            minutes: orderMinutes(name, args, result as CallToolResult),
+        });
+        // Another call is paying or watching this order, so this one waits and never pays it too
+        let behind = false;
+        for (let f = orders.busy(paid.orderId); f; f = orders.busy(paid.orderId)) {
+            behind = true;
+            await Promise.race([f, cancelOf(ctx.mcpReq.signal)]);
+            ctx.mcpReq.signal.throwIfAborted();
         }
-        if (orders.tried(paid.orderId)) return linkPath(paid, quoteIdOf(args), ctx, orders);
-        if (!pay.payer) return linkPath(paid, quoteIdOf(args), ctx, orders);
+        const after = orders.stateOf(paid.orderId);
+        if (behind && (after === "paid" || after === undefined)) return redeemOrder(paid);
+        if (why !== null) {
+            return linkPath(paid, {
+                kind: "check",
+                check: why,
+                askedMicros: paid.amountMicros,
+                confirmedMicros: confirmed,
+                ...(pay.payer ? {} : { wallet: false as const }),
+            });
+        }
+        // With no wallet nothing tried or held off the order, so the link comes with no reason line
+        if (!pay.payer) return linkPath(paid);
+        if (orders.tried(paid.orderId)) {
+            return linkPath(paid, { kind: "tried" });
+        }
+        // The user may already be paying at the link, so the wallet never pays the order too
+        if (orders.linkOpened(paid.orderId)) return linkPath(paid, { kind: "linked" });
+        const payStep: PaymentStep = allowance ? { ...paid, allowance: true } : paid;
+        const auto = deps.autopay;
+        // Held before the first await, so a same-terms retry waits on this call and opens no order
+        let ready = () => {};
+        const hold = new Promise<void>((resolve) => {
+            ready = resolve;
+        });
+        orders.markPaying(paid.orderId, hold);
+        // Each exit before pay holds the order as the link path does, a waiter waits on its prompt
+        const unpaid = <T>(exit: () => T): T => {
+            if (orders.flight(paid.orderId) === hold) orders.markPaid(paid.orderId, "unknown");
+            const r = exit();
+            const next = orders.flight(paid.orderId);
+            if (next !== undefined && next !== hold) void next.then(ready, ready);
+            else ready();
+            return r;
+        };
+        let payWait: number | undefined;
+        let reserved = false;
+        try {
+            // A person must answer within the order's life and still leave time to pay at its link
+            if (pay.payer.asksPerson?.(payStep) ?? true) {
+                const sc = (result as CallToolResult).structuredContent as Record<string, unknown>;
+                const life = await orderLife(pay, sc, paid.orderId, allowance, deps.now(), ctx);
+                ctx.mcpReq.signal.throwIfAborted();
+                if (life !== undefined) {
+                    payWait = Math.min(payTimeoutMs, life - linkRoomMs);
+                    if (payWait < minPayWaitMs) {
+                        return unpaid(() => linkPath(paid, { kind: "short" }));
+                    }
+                }
+            }
+            if (auto) {
+                const gate = await auto.gate(
+                    name as PaidTool,
+                    args,
+                    result as CallToolResult,
+                    paid,
+                );
+                if (gate.kind === "cap") return unpaid(() => capPath(paid, gate.lines));
+                if (gate.kind === "refused") {
+                    const outcome = { kind: "unavailable" as const, reason: gate.reason };
+                    return unpaid(() => linkPath(paid, { kind: "outcome", outcome }));
+                }
+                reserved = true;
+            }
+            ctx.mcpReq.signal.throwIfAborted();
+        } catch (e) {
+            // A cancel or failure before pay holds the order on its link, as the other exits do
+            if (reserved)
+                await auto?.settle(paid.orderId, { kind: "unavailable", reason: "start" });
+            if (orders.flight(paid.orderId) === hold) {
+                orders.markPaid(paid.orderId, "unknown");
+                orders.holdLink(paid.orderId);
+            }
+            ready();
+            throw e;
+        }
         orders.markTried(paid.orderId);
         // Never raced against the client's signal, since pay may have paid by the time it gives up
         // The outcome is recorded as it lands, even when this call is already gone
         const flight = pay.payer
             .pay(
-                allowance ? { ...paid, allowance: true } : paid,
-                maxPaymentMicros([confirmed!]),
+                payStep,
+                // Autopay held exactly the order's amount in the task, so pay may pay no more
+                auto ? paid.amountMicros : maxPaymentMicros([confirmed!]),
                 () => progress.note(waitingInPay),
+                payWait === undefined ? {} : { timeoutMs: payWait },
             )
             .catch((): PayOutcome => ({ kind: "unknown" }))
-            .then((o) => {
-                record(o);
+            .then(async (o) => {
+                // Recorded as it lands, so the hold holds even once the client is gone
+                recordPay(orders, paid.orderId, o);
+                if (auto) await auto.settle(paid.orderId, o);
                 return o;
             });
-        orders.markPaying(paid.orderId, flight);
+        orders.markPaying(paid.orderId, flight, hold);
+        void flight.then(ready);
         return afterPay(await flight);
 
-        function record(outcome: PayOutcome): void {
-            if (outcome.kind === "paid") orders.markPaid(paid.orderId, "paid");
-            else if (outcome.kind === "unknown" || spent(outcome)) {
-                orders.markPaid(paid.orderId, "unknown");
-            } else orders.forget(paid.orderId);
-        }
-
-        function spent(outcome: PayOutcome): boolean {
-            return outcome.kind === "declined" && spentRefusals.has(outcome.reason);
-        }
-
-        function afterPay(outcome: PayOutcome): Promise<RemoteResult> | RemoteResult {
+        async function afterPay(outcome: PayOutcome): Promise<RemoteResult> {
             if (outcome.kind === "paid") return redeem();
-            if (outcome.kind === "unknown" || spent(outcome)) return reread();
-            if (outcome.kind === "declined") {
-                // A refusal that never clears leaves the link as the way to pay this order
-                if (lastingRefusals.has(outcome.reason)) orders.holdLink(paid.orderId);
-                return result;
-            }
-            return linkPath(paid, quoteIdOf(args), ctx, orders);
+            if (outcome.kind === "unknown" || spentOutcome(outcome)) return reread(outcome);
+            const capped = await auto?.outcomeCap(name as PaidTool, args, paid, outcome);
+            if (capped) return capPath(paid, capped);
+            return linkPath(paid, { kind: "outcome", outcome });
         }
 
         function redeem(): Promise<RemoteResult> {
@@ -576,25 +910,27 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         }
 
         // Pay may have paid, so the order's own page says whether it did
-        async function reread(): Promise<RemoteResult> {
-            const state = await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?");
-            if (state === "paid") return redeem();
-            if (state === "unpaid") {
+        async function reread(
+            outcome: Exclude<PayOutcome, { kind: "paid" }>,
+        ): Promise<RemoteResult> {
+            const read = await readUnsure(orders, pay.status, paid.orderId, ctx.mcpReq.signal);
+            switch (read) {
+                case "paid":
+                    return redeem();
                 // The order stays tried, so pay is never started for it again
-                orders.forget(paid.orderId);
-                return result;
+                case "unpaid":
+                    return linkPath(paid, { kind: "outcome", outcome });
+                case "settling":
+                    return waitAndRedeem(paid, false);
+                case "unread":
+                    return toolError(unpaidText("timeout", paid));
+                case "expired":
+                case "unknown_order":
+                    return toolError(unpaidText(read, paid));
+                case "review":
+                case "refunded":
+                    return toolError(unpaidText("closed", paid));
             }
-            if (state === "settling") return waitAndRedeem(paid, false);
-            if (state === "review") {
-                // A payment under manual review may still land, so the hold stays
-                orders.markPaid(paid.orderId, "unknown");
-                return toolError(unpaidText("closed", paid));
-            }
-            if (state === "?") return toolError(unpaidText("timeout", paid));
-            orders.forget(paid.orderId);
-            if (state === "expired") return toolError(unpaidText("expired", paid));
-            if (state === null) return toolError(unpaidText("unknown_order", paid));
-            return toolError(unpaidText("closed", paid));
         }
     };
 
@@ -605,6 +941,15 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         const params = forwardParams(req, ctx, clientCapabilities(ctx));
         const progress = progressFor(ctx);
         let result: RemoteResult;
+        // One extension of a sandbox at a time, the agent's after autopay's running check
+        const release =
+            deps.autopay && req.params.name === "bugnet_extend"
+                ? await deps.autopay.agentExtend(
+                      req.params.arguments?.handle,
+                      () => progress.note("waiting for autopay's extension of this sandbox"),
+                      ctx.mcpReq.signal,
+                  )
+                : undefined;
         try {
             result =
                 deps.pay && isPaidTool(req.params.name)
@@ -612,6 +957,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                     : deps.pay && req.params.name === "bugnet_redeem"
                       ? await redeemFlow(req, ctx, params, deps.pay, progress)
                       : await call(params, ctx, progress.relay);
+            if (!deps.pay && freshStart(req, ctx)) markOwnFrom(result);
         } catch (e) {
             if (ctx.mcpReq.signal.aborted) throw e;
             // A JSON-RPC error from the gateway reaches the local client as the same error
@@ -619,13 +965,31 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 throw new ProtocolError(e.code, e.message, e.data);
             deps.log.warn("gateway call failed", { tool: req.params.name, err: errText(e) });
             return toolError("Bugnet's gateway did not answer, a retry may work.");
+        } finally {
+            release?.();
         }
         if (deps.pay) dropUsed(req, result, deps.pay.orders, ctx.mcpReq.signal);
-        noteStarted(req, result, deps.started, relayed);
+        const mine = noteStarted(
+            req,
+            result,
+            deps.started,
+            (id) => ownOrders.isOwn(id),
+            freshStart(req, ctx),
+        );
+        if (deps.autopay) {
+            deps.autopay.observe(req.params.name, { ...req.params.arguments }, result);
+            await deps.autopay.tieStart(req.params.name, result);
+            const args = { ...req.params.arguments };
+            await deps.autopay.countPaid(req.params.name, args, result, mine);
+            if (mine !== null) await deps.autopay.started(mine, result);
+        }
         return withoutEnvelope(result) as CallToolResult | InputRequiredResult;
     };
 
-    server.setRequestHandler("tools/call", async (req, ctx) => {
+    const dispatch = async (
+        req: CallToolRequest,
+        ctx: ServerContext,
+    ): Promise<CallToolResult | InputRequiredResult> => {
         const name = req.params.name;
         if (name === secretFromEnvName) {
             return secretFromEnv(req.params.arguments, ctx, secretDeps);
@@ -634,6 +998,19 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             return toolError(`${putGrantToolName} is for the bridge itself.`);
         }
         return passThrough(req, ctx);
+    };
+
+    server.setRequestHandler("tools/call", async (req, ctx) => {
+        const auto = deps.autopay;
+        if (!auto) return dispatch(req, ctx);
+        // Any call naming a sandbox counts as using it, and carries what autopay did to it since
+        const handle = (req.params.arguments as { handle?: unknown } | undefined)?.handle;
+        // A stop counts before it is sent, whatever the gateway answers, and is never a use
+        if (req.params.name === "bugnet_stop") auto.stopping(handle);
+        else auto.touch(handle);
+        const result = await dispatch(req, ctx);
+        if (isInputRequiredResult(result)) return result;
+        return withNotes(result, auto.takeNotes(handle));
     });
     return server;
 }

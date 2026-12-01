@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
     afterPaymentText,
     orderKey,
+    lateSettling,
+    orderRead,
     orderStatus,
     PaidOrders,
     paidOrderTtlMs,
@@ -68,6 +70,36 @@ it("keys a start by package and an extend by sandbox and package", () => {
     expect(orderKey("bugnet_start", {})).toBeNull();
     expect(orderKey("bugnet_extend", { packageId: "small-10m" })).toBeNull();
     expect(orderKey("bugnet_status", { packageId: "small-10m" })).toBeNull();
+});
+
+it("keys a start by the window it buys, as the gateway rounds it", () => {
+    const start = (minutes?: unknown, packageId = "small-10m") =>
+        orderKey("bugnet_start", {
+            quoteId: "q",
+            packageId,
+            ...(minutes === undefined ? {} : { minutes }),
+        });
+    // Absent, or anything up to 10, buys the package's own window
+    expect(start()).toBe("start\0small-10m");
+    for (const own of [10, 5, 1, 0, -3]) expect(start(own), String(own)).toBe(start());
+    // Other numbers round up to whole 10-minute blocks
+    expect(start(25)).toBe(start(30));
+    expect(start(30)).toBe("start\0small-10m\x0030");
+    expect(start(21)).toBe(start(30));
+    expect(start(20)).not.toBe(start(30));
+    expect(start(60)).toBe("start\0small-10m\x0060");
+    // An id's number is no window, dev-edge-64m names its 64 MiB edge transfers and buys 10 min
+    expect(start(undefined, "dev-edge-64m")).toBe("start\0dev-edge-64m");
+    expect(start(10, "dev-edge-64m")).toBe("start\0dev-edge-64m");
+    expect(start(30, "dev-edge-64m")).toBe("start\0dev-edge-64m\x0030");
+    expect(start(64, "dev-edge-64m")).toBe("start\0dev-edge-64m\x0070");
+    expect(start(128, "dev-edge-64m")).toBe("start\0dev-edge-64m\x00130");
+    // A value that is not a number keeps a key of its own
+    const odd = [start("60"), start(null), start(Number.NaN), start({ m: 60 })];
+    expect(new Set([...odd, start(), start(60)]).size).toBe(odd.length + 2);
+    expect(
+        orderKey("bugnet_extend", { handle: testHandle, packageId: "small-10m", minutes: 60 }),
+    ).toBe(`extend\0${testHandle}\0small-10m`);
 });
 
 describe("allowance orders", () => {
@@ -155,6 +187,7 @@ it("holds a pay in flight and forgets an order without forgetting it was tried",
     const k = "start\0small-10m";
     orders.see(k, step);
     const flight = Promise.resolve("done");
+    orders.markTried(step.orderId);
     orders.markPaying(step.orderId, flight);
     expect(orders.heldFor(k)).toEqual({ ...step, state: "paying" });
     expect(orders.flight(step.orderId)).toBe(flight);
@@ -191,6 +224,34 @@ it("holds a link once issued, but never takes a running poll's place", () => {
     expect(orders.heldFor(k)?.state).toBe("paying");
     orders.holdLink("ord_none");
     expect(orders.step("ord_none")).toBeUndefined();
+});
+
+describe("orderRead and lateSettling", () => {
+    const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
+    const sig = () => AbortSignal.timeout(5_000);
+
+    it("gives the deadline and Payments' clock with the state", async () => {
+        const body = {
+            state: "settling",
+            expiresAt: "2026-12-01T10:00:00.000Z",
+            now: "2026-12-01T10:00:30.000Z",
+        };
+        const read = await orderRead("https://pay.example", "ord_a", sig(), answer(body));
+        expect(read).toEqual({
+            state: "settling",
+            expiresAt: Date.parse(body.expiresAt),
+            now: Date.parse(body.now),
+        });
+        expect(lateSettling(read, 0)).toBe(true);
+        expect(lateSettling({ ...read!, now: Date.parse(body.expiresAt) - 1 }, 0)).toBe(false);
+        // Without Payments' clock the bridge's own decides, and without a deadline nothing is late
+        expect(lateSettling({ state: "settling", expiresAt: 10 }, 10)).toBe(true);
+        expect(lateSettling({ state: "settling" }, 10)).toBe(false);
+        expect(lateSettling({ state: "unpaid", expiresAt: 1, now: 5 }, 5)).toBe(false);
+        expect(
+            await orderRead("https://pay.example", "ord_a", sig(), answer({ state: "paid" })),
+        ).toEqual({ state: "paid" });
+    });
 });
 
 describe("orderStatus", () => {
@@ -311,4 +372,46 @@ it("appends the paid order's line to an error result's text and message", () => 
     expect(spent.content).toEqual([
         { type: "text", text: `payment refused: order_expired.${spentOrderText(step)}` },
     ]);
+});
+
+it("finds a hold under each of its keys, and only those", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m\x0020", step, "start\0small-10m\x0030");
+    orders.holdLink(orderId);
+    expect(orders.heldFor("start\0small-10m\x0020")?.orderId).toBe(orderId);
+    expect(orders.heldFor("start\0small-10m\x0030")?.orderId).toBe(orderId);
+    expect(orders.heldFor("start\0small-10m")).toBeUndefined();
+    expect(orders.held(orderId, "start\0small-10m\x0030")?.orderId).toBe(orderId);
+    expect(orders.held(orderId, "start\0small-10m")).toBeUndefined();
+    // A later sight with one key keeps no stale second key
+    orders.see("start\0small-10m\x0020", step);
+    expect(orders.heldFor("start\0small-10m\x0030")).toBeUndefined();
+});
+
+it("never lets a flight take another call's live place, only its own", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m", step);
+    const hold = Promise.resolve("hold");
+    const other = Promise.resolve("other");
+    expect(orders.markPaying(orderId, hold)).toBe(true);
+    expect(orders.busy(orderId)).toBe(hold);
+    expect(orders.markPaying(orderId, other)).toBe(false);
+    expect(orders.flight(orderId)).toBe(hold);
+    const flight = Promise.resolve("pay");
+    expect(orders.markPaying(orderId, flight, hold)).toBe(true);
+    expect(orders.flight(orderId)).toBe(flight);
+    orders.markPaid(orderId, "paid");
+    expect(orders.busy(orderId)).toBeUndefined();
+    expect(orders.stateOf(orderId)).toBe("paid");
+    expect(orders.markPaying(orderId, other)).toBe(true);
+});
+
+it("never counts a watch on an order's link as a pay run", () => {
+    const orders = new PaidOrders(() => 1_000);
+    orders.see("start\0small-10m", step);
+    orders.holdLink(orderId);
+    orders.markPaying(orderId, Promise.resolve("watching"));
+    expect(orders.heldFor("start\0small-10m")?.state).toBe("paying");
+    expect(orders.tried(orderId)).toBe(false);
+    expect(orders.linkOpened(orderId)).toBe(true);
 });

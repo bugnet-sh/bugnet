@@ -72,6 +72,9 @@ const settings: SignerSettings = {
     allowancePayTo: [allowanceWallet],
     keyOrigin: origin,
     walletEnv: null,
+    autopay: false,
+    taskMicros: 5_000_000,
+    taskMinutes: 240,
 };
 
 interface Sent {
@@ -201,9 +204,32 @@ describe("key payer", () => {
         expect(sent).toHaveLength(1);
     });
 
+    it("names a busy order page before anything is signed apart from a busy submit", async () => {
+        for (const status of [429, 503]) {
+            const sent: string[] = [];
+            const fetcher = (async (url: string) => {
+                sent.push(url);
+                return Response.json({ error: "busy" }, { status });
+            }) as typeof fetch;
+            expect(await payer(fetcher).pay(step, 50_000), String(status)).toEqual({
+                kind: "unavailable",
+                reason: "key_unreachable",
+            });
+            expect(sent).toHaveLength(1);
+        }
+        const { fetcher } = fakePayments(offer(), () =>
+            Response.json({ error: "rate_limited" }, { status: 429 }),
+        );
+        expect(await payer(fetcher).pay(step, 50_000)).toEqual({
+            kind: "unavailable",
+            reason: "key_busy",
+        });
+        expect(await ledger.spentToday()).toBe(50_000);
+    });
+
     it("counts a server error after submit as spent and unknown", async () => {
         const { fetcher } = fakePayments(offer(), () => Response.json({}, { status: 502 }));
-        expect(await payer(fetcher).pay(step, 50_000)).toEqual({ kind: "unknown" });
+        expect(await payer(fetcher).pay(step, 50_000)).toEqual({ kind: "unknown", by: "key" });
         expect(await ledger.spentToday()).toBe(50_000);
     });
 

@@ -44,7 +44,11 @@ beforeAll(async () => {
         getPlacement: () => ({ placement: placement(PlacementState.READY) }),
     });
     route = await fakeSecretsRoute();
-    await writeFile(join(dir, "mcp.toml"), `secrets_url = "${route.url}"\n`);
+    // A test run never opens a browser on the machine running it
+    await writeFile(
+        join(dir, "mcp.toml"),
+        `secrets_url = "${route.url}"\npay_open_browser = false\n`,
+    );
 }, 60_000);
 
 afterAll(async () => {
@@ -67,6 +71,31 @@ describe.each(["sources", "bundle", ...(process.env.BUGNET_BRIDGE_BIN ? ["given"
             expect(bad.status).toBe(2);
             expect(bad.stdout).toBe("");
             expect(bad.stderr).toMatch(/^bugnet-mcp: /);
+        });
+
+        it("serves Claude Code on the 2025 protocol, where its URL prompts close", async () => {
+            const transport = new StdioClientTransport({
+                command: node,
+                args: [bin(), "--gateway", gateway.url, "--config", join(dir, "mcp.toml")],
+                cwd: dir,
+                stderr: "pipe",
+            });
+            const client = new Client(
+                { name: "claude-code", version: "2.1.327" },
+                {
+                    capabilities: { elicitation: { form: {}, url: {} } },
+                    versionNegotiation: { mode: "auto" },
+                },
+            );
+            await client.connect(transport);
+            try {
+                expect(client.getProtocolEra()).toBe("legacy");
+                expect(client.getNegotiatedProtocolVersion()).toBe("2025-11-25");
+                const { tools } = await client.listTools();
+                expect(tools.map((t) => t.name)).toContain("bugnet_start");
+            } finally {
+                await client.close();
+            }
         });
 
         for (const era of ["legacy", "modern"] as const) {

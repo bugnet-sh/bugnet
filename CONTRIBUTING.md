@@ -220,9 +220,10 @@ local run above.
 
 ## The bridge
 
-`npx @bugnet/mcp` is a local stdio MCP server that passes every gateway tool through unchanged,
-except that it pays or shows the pay link for a payment step of `bugnet_start`, `bugnet_extend` or
-`bugnet_x402_budget`, and adds `bugnet_secret_from_env`. That tool reads a secret from an
+`npx @bugnet/mcp` is a local stdio MCP server that passes every gateway tool through, unchanged
+apart from what follows: it pays or shows the pay link for a payment step of `bugnet_start`,
+`bugnet_extend` or `bugnet_x402_budget`, under autopay drops their approval flag and adds autopay's
+notes to results, and adds `bugnet_secret_from_env`. That tool reads a secret from an
 environment variable, a `.env` file or a macOS keychain item, asks the user to confirm the name,
 source and hosts, and seals it to the egress proxy, so the value never enters the chat. A client
 that cannot ask gets only the preset hosts of a known secret, for a sandbox this bridge started.
@@ -244,25 +245,60 @@ bridge pays it with the `pay` CLI (`src/pay.ts`). It checks that the pay link is
 `pay mcp --allow-origin <pay_origin> --allow-network mainnet --max-payment <confirmPriceUsd>` with
 every `PAY_*` variable and `NO_DNA` removed and no client capabilities, so pay asks for Touch ID and
 fails closed without it. It pays an order at most once, keeps a paid order it could not use for 30
-minutes (`src/orders.ts`) and uses it before opening a new order for the same package.
-`pay_command = ""` turns pay off. `BUGNET_LIVE_PAY=1 pnpm test packages/bridge/src/pay.live.test.ts`
-runs the real `pay`.
+minutes (`src/orders.ts`) and uses it before opening a new order for the same terms: the package
+and, for a start, its window. Windows are fixed 10-minute blocks: no `minutes`, or any number up
+to 10, is the package's own window, other values round up to a multiple of 10, and the hold is
+also stored under the window the payment step names. `pay_command = ""` turns pay off.
+`BUGNET_LIVE_PAY=1 pnpm test packages/bridge/src/pay.live.test.ts` runs the real `pay`.
 
-Without `pay`, or after pay could not start, the payment step leads with the pay link for the
-agent to show in its reply (`src/linkpay.ts`). The first `bugnet_redeem` of that order waits
-20 s and, if it is still unpaid, returns the link again. Each later redeem polls
-`/o/<orderId>/status` every 2.5 s for up to 10 minutes. `pay_link_dialog = true` opens the link
-in a URL dialog instead, for clients that declare URL elicitation.
+Every payment step the wallet on this computer does not pay goes to `linkPath` in `src/bridge.ts`:
+pay absent or off, Touch ID cancelled or unanswered, any pay, key signer or Payments refusal, a
+`price`, `pay_to` or `network` check, an order pay already tried, or an order that expires too soon
+to wait for Touch ID. A step whose link fails the `origin`, `path` or `memo` check is returned
+unchanged and never held. When the wallet tried, the result leads with one line from
+`src/notpaid.ts` saying why, then `Pay $X USDC here: <link>` (`src/linkpay.ts`). The order stays
+held on its link until it expires, so the next call for the same terms gets the same order, and pay
+never runs on an order whose link was given out.
+
+On a 2025-11-25 connection whose client declares URL elicitation, the link goes out as the
+client's own URL prompt inside the same call. The bridge watches `/o/<orderId>/status`, sends
+`notifications/elicitation/complete` once the order is paid, which closes the prompt, and redeems
+the order. When the user closes the prompt or 10 minutes pass, it reads the page once more before
+it calls the order unpaid. Claude Code closes such a prompt by itself only on 2025-11-25, so
+`src/era.ts` answers its `server/discover` probe with method not found, and Claude Code falls
+back to `initialize` for 2025-11-25. Other clients get the text step. The first `bugnet_redeem`
+of the order waits 20 s and, if it is still unpaid, returns the link again, and each later redeem
+polls the page every 2.5 s for up to 10 minutes. `pay_link_dialog = true` matters only for
+2026-protocol clients that declare URL elicitation, and opens the link in their URL dialog, which
+goes on once the user answers it.
+
+`pay_open_browser` (`"auto"`, `true` or `false`, `src/browser.ts`) opens the order's pay page in
+the default browser once per order, only after pay's run and the link checks. It opens at once
+for a client that gets the text step and for a 2026 `pay_link_dialog` dialog, which leaves no call
+running to time, and for a 2025 prompt the user has not answered 15 s after it appeared. Auto means
+macOS with no `SSH_CONNECTION`, `SSH_TTY` or `CI` in the environment and a desktop login session,
+which `/bin/launchctl managername` names `Aqua`. Any answer other than Aqua keeps auto off.
 
 With `pay_signer = "key"` the bridge signs payments itself from a local wallet file or from the
 variable `wallet_env` names, read from the working directory's `.env` or the environment at each
 payment (`src/keypay.ts`, `src/keyfile.ts`). It builds Payments' exact transaction, checks the
 pinned `pay_to`, `fee_payer` and `allowance_pay_to` wallets and the memo, and holds every payment
-under `max_payment_usd` and `daily_usd`, which cannot go above $20 and $100. Each payment takes
+under `max_payment_usd` and `daily_usd`, which cannot go above $20 and $100, and under autopay
+also under `task_usd` and `task_hours`, at most $100 and 24 hours per sandbox. Each payment takes
 one file in a per-day spend ledger under `~/.config/bugnet/spend/` (`src/spend.ts`). These
 settings are read only from `~/.config/bugnet/mcp.toml`, never from `--config`.
 [`packages/bridge/README.md`](packages/bridge/README.md) "Paying from a local wallet file" has
 the user side.
+
+`autopay = true` (`src/autopay.ts`) lets the key pay with no approval click. The bridge drops
+`anthropic/requiresUserInteraction` from the three paid tools in the list it serves, and pays only
+for start orders it opened itself (`PaidOrders.isOwn` in `src/orders.ts`) and sandboxes it started
+(`Autopay.owned` in `src/autopay.ts`). Each sandbox's spend and paid minutes, payments made by hand
+included, sit in a task ledger under `~/.config/bugnet/tasks/` (`src/tasks.ts`), named by a hash of
+the handle. Four minutes before a watched sandbox's deadline the bridge calls `bugnet_status` and,
+when the sandbox runs, was used and fits the caps, pays and redeems its `-more` extension with
+`bugnet_extend`. [`packages/bridge/README.md`](packages/bridge/README.md) "Autopay" has the user
+side.
 
 `pnpm --filter @bugnet/mcp mcpb` writes the Claude Desktop extension to
 `packages/bridge/dist/bugnet.mcpb`.

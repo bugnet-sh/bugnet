@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import {
     payArgs,
     payEnv,
     paymentStep,
+    payLinkRefusal,
     payRefusal,
     paidTools,
     payTimeoutMs,
@@ -180,6 +182,26 @@ describe("pay helpers", () => {
         ).toBe("$5.053");
     });
 
+    it("knows an order's own pay link, the one check payRefusal and the browser share", () => {
+        const origin = "https://pay.bugnet.sh";
+        const own = { orderId, payUrl: `${origin}/o/${orderId}` };
+        expect(payLinkRefusal(own, origin)).toBeNull();
+        for (const [payUrl, part] of [
+            [`https://pay.evil.example/o/${orderId}`, "origin"],
+            [`http://pay.bugnet.sh/o/${orderId}`, "origin"],
+            [`https://pay.bugnet.sh:8443/o/${orderId}`, "origin"],
+            [`https://me:pw@pay.bugnet.sh/o/${orderId}`, "origin"],
+            [`https://pay.bugnet.sh@pay.evil.example/o/${orderId}`, "origin"],
+            [`${origin}/o/ord_other`, "path"],
+            [`${origin}/o/${orderId}/`, "path"],
+            [`${origin}/x/${orderId}`, "path"],
+            [`${origin}/o/${orderId}?next=https://evil.example`, "path"],
+            [`${origin}/o/${orderId}#x`, "path"],
+        ] as const) {
+            expect(payLinkRefusal({ orderId, payUrl }, origin), payUrl).toBe(part);
+        }
+    });
+
     it("refuses a link off the origin, off the order's path, naming another memo or above the price", () => {
         const step = paymentStep("bugnet_start", stepResult())!;
         const required = paymentRequired(stepResult())!;
@@ -265,7 +287,11 @@ describe("PayCli", () => {
 
     const step = paymentStep("bugnet_start", stepResult())!;
 
-    const run = async (env: Record<string, string> = {}, opts: Partial<PayCliOptions> = {}) => {
+    const run = async (
+        env: Record<string, string> = {},
+        opts: Partial<PayCliOptions> = {},
+        timeoutMs?: number,
+    ) => {
         const { log, lines } = recordingLog();
         const record = join(dir, `record-${++n}.json`);
         const cli = new PayCli({
@@ -282,9 +308,14 @@ describe("PayCli", () => {
             ...opts,
         });
         let notes = 0;
-        const outcome = await cli.pay(step, 50_000, () => {
-            notes += 1;
-        });
+        const outcome = await cli.pay(
+            step,
+            50_000,
+            () => {
+                notes += 1;
+            },
+            timeoutMs === undefined ? undefined : { timeoutMs },
+        );
         const starts = await readFile(`${record}.starts`, "utf8").then(
             (t) => t.split("\n").filter(Boolean).length,
             () => 0,
@@ -366,11 +397,16 @@ describe("PayCli", () => {
             kind: "declined",
             reason: "order_expired",
         });
+        // Only pay's own unknowns may name Touch ID to the user
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: "Touch ID was cancelled" })).outcome).toEqual({
             kind: "unknown",
+            by: "pay",
         });
         const other = JSON.stringify({ paid: true, orderId: "ord_other" });
-        expect((await run({ BUGNET_FAKE_PAY_ANSWER: other })).outcome).toEqual({ kind: "unknown" });
+        expect((await run({ BUGNET_FAKE_PAY_ANSWER: other })).outcome).toEqual({
+            kind: "unknown",
+            by: "pay",
+        });
         // Port 8, the pay link's other answers to a request carrying a payment
         const busy = JSON.stringify({ refused: "too_many_requests" });
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: busy })).outcome).toEqual({
@@ -380,12 +416,67 @@ describe("PayCli", () => {
         const settling = JSON.stringify({ state: "settling", orderId: step.orderId });
         expect((await run({ BUGNET_FAKE_PAY_ANSWER: settling })).outcome).toEqual({
             kind: "unknown",
+            by: "pay",
         });
+    });
+
+    it("gives the retry only what is left of one wait, and skips it when too little is", async () => {
+        // Each look at the clock moves it 2 s, so after the first attempt under a minute is left
+        let t = 1_000_000;
+        const now = () => (t += 2_000);
+        const r = await run({ BUGNET_FAKE_PAY_NETWORK_BUG: "1" }, { now }, 61_000);
+        expect(r.starts).toBe(1);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
+        expect(r.lines.map((l) => JSON.parse(l).msg)).toContain("pay not retried, too little time");
+    });
+
+    it("ends the retry at the first attempt's end, not a fresh wait after it", async () => {
+        // The clock moves only when pay lists its tools, 55 s the first time and 64.95 s the next
+        const record = join(dir, "retry-clock");
+        const lists = () => {
+            try {
+                return readFileSync(`${record}.lists`, "utf8").split("\n").filter(Boolean).length;
+            } catch {
+                return 0;
+            }
+        };
+        const now = () => {
+            const n = lists();
+            return 1_000_000 + (n >= 1 ? 55_000 : 0) + (n >= 2 ? 64_950 : 0);
+        };
+        const env = {
+            BUGNET_FAKE_PAY_RECORD: record,
+            BUGNET_FAKE_PAY_NETWORK_BUG: "1",
+            BUGNET_FAKE_PAY_RETRY_DELAY_MS: "300",
+        };
+        // The retry runs with 65 s left of the 120 s wait, and its call gets the last 50 ms
+        const r = await run(env, { now }, 120_000);
+        expect(lists()).toBe(2);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
+    });
+
+    it.each([
+        ["connecting", "BUGNET_FAKE_PAY_BOOT_DELAY_MS"],
+        ["listing its tools", "BUGNET_FAKE_PAY_LIST_DELAY_MS"],
+    ])(
+        "bounds pay's start-up by the time left while %s",
+        async (_n, slow) => {
+            const begun = Date.now();
+            const r = await run({ [slow]: "6000" }, {}, 1_000);
+            expect(r.outcome).toEqual({ kind: "unavailable", reason: "start" });
+            expect(Date.now() - begun).toBeLessThan(4_000);
+        },
+        30_000,
+    );
+
+    it("waits no longer than the order's life allows when the call says so", async () => {
+        const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, {}, 300);
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
     });
 
     it("answers unknown when pay outlives its timeout, since it may have paid", async () => {
         const r = await run({ BUGNET_FAKE_PAY_DELAY_MS: "5000" }, { timeoutMs: 300 });
-        expect(r.outcome).toEqual({ kind: "unknown" });
+        expect(r.outcome).toEqual({ kind: "unknown", by: "pay" });
     });
 });
 
