@@ -2432,6 +2432,35 @@ describe.each(["legacy", "modern"] as const)("opening the pay page, %s client", 
     });
 });
 
+describe("opening the pay page for a 2026 client's round-trip dialog", () => {
+    it("opens it at once, once per order, as for a client that gets the text step", async () => {
+        const opened: string[] = [];
+        const reads: PublicOrderState[] = ["unpaid", "paid"];
+        const payer = payingPayer(testPayments(), {
+            outcome: { kind: "unavailable", reason: "start" },
+            pays: false,
+        });
+        const b = await bridge({
+            remote: fakeRemote(handled),
+            era: "modern",
+            elicitUrl: () => ({ action: "decline" }),
+            deps: {
+                payLinkDialog: true,
+                pay: devPay(testPayments(), payer, { status: async () => reads.shift() ?? "paid" }),
+                openPayPage: (url) => opened.push(url),
+            },
+        });
+        const first = await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(b.urls).toEqual([standInStep.payUrl]);
+        expect(first).toEqual(expect.objectContaining(paymentStepResult(standInStep, "q")));
+        expect(opened).toEqual([standInStep.payUrl]);
+        // The same order's dialog again, and no second tab
+        await b.client.callTool({ name: "bugnet_start", arguments: standInArgs });
+        expect(b.urls).toEqual([standInStep.payUrl, standInStep.payUrl]);
+        expect(opened).toEqual([standInStep.payUrl]);
+    });
+});
+
 // A clock that moves only when a test moves it, waking each sleeper in time order on the way
 function manualClock() {
     let t = testNow;

@@ -270,8 +270,9 @@ polls the page every 2.5 s for up to 10 minutes. `pay_link_dialog = true` matter
 goes on once the user answers it.
 
 `pay_open_browser` (`"auto"`, `true` or `false`, `src/browser.ts`) opens the order's pay page in
-the default browser once per order, only after pay's run and the link checks: at once for a client
-without the prompt, and for a prompt the user has not answered 15 s after it appeared. Auto means
+the default browser once per order, only after pay's run and the link checks. It opens at once
+for a client that gets the text step and for a 2026 `pay_link_dialog` dialog, which leaves no call
+running to time, and for a 2025 prompt the user has not answered 15 s after it appeared. Auto means
 macOS with no `SSH_CONNECTION`, `SSH_TTY` or `CI` in the environment and a desktop login session,
 which `/bin/launchctl managername` names `Aqua`.
 

@@ -589,8 +589,9 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             orders.holdLink(step.orderId);
             const line = why === undefined ? undefined : notPaidLine(why);
             if (urlPrompts(ctx)) return promptAndRedeem(step, quoteIdOf(args), line);
-            if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
+            // A 2026 dialog leaves no call running to time, so its page opens at once as well
             openPage(pay, step);
+            if (linkDialog(ctx)) return payLinkRequest(step, deps.now(), line);
             return paymentStepResult(step, quoteIdOf(args), line === undefined ? [] : [line]);
         };
         // A cap autopay reached is said plainly, with the link the user may still pay by hand

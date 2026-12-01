@@ -185,10 +185,12 @@ order and link, never a second order or a second Touch ID, and pay is not run fo
 again. Once it has expired, the next call opens a new order and pay asks once for it.
 
 With `pay_open_browser` on, the bridge also opens that link in your default browser, once per
-order. A client without the prompt gets it at once. With the prompt, it opens only if you have
-not answered the prompt 15 seconds after it appeared, and never after you accepted it (the client
-opens the link then) or closed it. It opens a link only after pay has finished with the order,
-and only a link on `pay_origin` at the order's own path, run without a shell.
+order. A client that gets the payment step gets it at once, and so does a 2026-protocol client
+that shows the link in its own dialog with `pay_link_dialog = true`, where accepting that dialog
+may open a second tab. With the prompt that closes itself, it opens only if you have not answered
+the prompt 15 seconds after it appeared, and never after you accepted it (the client opens the
+link then) or closed it. It opens a link only after pay has finished with the order, and only a
+link on `pay_origin` at the order's own path, run without a shell.
 
 `"auto"`, the default, is on only at a Mac desktop: macOS, neither `SSH_CONNECTION` nor `SSH_TTY`
 set, `CI` unset, and a desktop login session (`/bin/launchctl managername` answers `Aqua`; over SSH
