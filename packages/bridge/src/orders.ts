@@ -240,8 +240,7 @@ export function recordPay(orders: PaidOrders, orderId: string, outcome: PayOutco
 export type UnsureRead =
     "paid" | "unpaid" | "settling" | "review" | "unread" | "expired" | "unknown_order" | "refunded";
 
-// After a pay that may have paid, the order's page decides, and the hold stays unless the order
-// can no longer be paid
+// The hold stays unless the order can no longer be paid
 export async function readUnsure(
     orders: PaidOrders,
     status: (orderId: string, signal: AbortSignal) => Promise<PublicOrderState | null>,

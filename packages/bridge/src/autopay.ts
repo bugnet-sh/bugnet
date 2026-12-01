@@ -325,8 +325,7 @@ export class Autopay {
         }
     }
 
-    // Any start that named its sandbox joins the sandbox's task, whoever started it, so a restart
-    // or another bridge never resets the budget, and a failed tie fails closed for that sandbox
+    // A restart or another bridge never resets the budget, and a failed tie fails closed
     async tieStart(tool: string, result: RemoteResult): Promise<void> {
         if (tool !== "bugnet_start" && tool !== "bugnet_redeem") return;
         if (isInputRequiredResult(result) || (result as CallToolResult).isError) return;
@@ -1024,8 +1023,7 @@ export class Autopay {
         return state === "ended" || state === "failed";
     }
 
-    // Whether an unpaid outcome paid after all, read as the agent's paid calls read it, stopping
-    // auto-extend when it did not while the order stays held for the agent's next extension
+    // Read as the agent's paid calls read it, so the hold stays for the agent's next extension
     private async landed(
         handle: string,
         t: Tracked,
