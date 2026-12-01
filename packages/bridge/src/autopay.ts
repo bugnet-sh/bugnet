@@ -371,25 +371,35 @@ export class Autopay {
     }
 
     // The one rule for an order applied to a sandbox of this bridge, whoever paid it
-    private async countOrder(handle: string, orderId: string, known?: TaskTotals): Promise<void> {
+    // True when the task lacked the order, so someone other than autopay paid it
+    private async countOrder(
+        handle: string,
+        orderId: string,
+        known?: TaskTotals,
+    ): Promise<boolean> {
         const task = handleTask(handle);
         try {
-            if ((await this.deps.tasks.has(task, orderId)) === true) return;
+            if ((await this.deps.tasks.has(task, orderId)) === true) return false;
             const noted = this.deps.pay.orders.terms(orderId);
             const terms =
                 known ??
                 (noted && noted.minutes !== null
                     ? { micros: noted.micros, minutes: noted.minutes }
                     : undefined);
-            if (terms === undefined) return this.untie(handle, "autopay_terms");
-            if (!(await this.deps.tasks.record(task, orderId, terms))) return;
+            if (terms === undefined) {
+                await this.untie(handle, "autopay_terms");
+                return true;
+            }
+            if (!(await this.deps.tasks.record(task, orderId, terms))) return false;
             this.deps.log.info("autopay counted a payment it did not make", {
                 handle: handleTag(handle),
                 orderId,
                 micros: terms.micros,
             });
+            return true;
         } catch {
             await this.untie(handle, "autopay_ledger");
+            return false;
         }
     }
 
@@ -1056,8 +1066,8 @@ export class Autopay {
         ).catch(() => null);
         if (again && !again.isError) {
             orders.drop(step.orderId);
-            await this.countOrder(handle, step.orderId, paidAsk);
-            return this.extended(handle, t, again, paidAsk);
+            const byHand = await this.countOrder(handle, step.orderId, paidAsk);
+            return this.extended(handle, t, again, paidAsk, byHand);
         }
         // No answer in time may still have applied it, so the paid order stays held for the agent
         if (again === null) {
@@ -1182,6 +1192,7 @@ export class Autopay {
         t: Tracked,
         result: CallToolResult,
         paid: TaskTotals,
+        byHand = false,
     ): Promise<void> {
         const d = (result.structuredContent as { deadline?: unknown } | undefined)?.deadline;
         const deadline = typeof d === "string" ? Date.parse(d) : NaN;
@@ -1194,11 +1205,15 @@ export class Autopay {
             minutes: paid.minutes,
             taskMicros: total.micros,
         });
+        const task = `task: ${usdText(total.micros)} of ${dollars(this.deps.settings.taskMicros)}`;
+        // A payment made by hand at the link is never told as autopay's own
         this.note(
             handle,
-            `Autopay extended this sandbox by ${paid.minutes} min for ${usdText(paid.micros)} ` +
-                `(task: ${usdText(total.micros)} of ` +
-                `${dollars(this.deps.settings.taskMicros)} spent).`,
+            byHand
+                ? `This sandbox was extended by ${paid.minutes} min with the order the user paid ` +
+                      `at its link (${usdText(paid.micros)}; ${task} spent).`
+                : `Autopay extended this sandbox by ${paid.minutes} min for ` +
+                      `${usdText(paid.micros)} (${task} spent).`,
         );
         if (!Number.isFinite(deadline)) {
             return this.schedule(handle, t, this.deps.now() + retryMs);

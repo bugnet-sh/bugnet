@@ -1930,9 +1930,10 @@ describe("the bridge under autopay", () => {
                 micros: morePrice,
                 minutes: 10,
             });
+            // The user paid it, so the line never says autopay did
             expect(s.autopay.takeNotes(handle)).toEqual([
-                "Autopay extended this sandbox by 10 min for $0.003355 (task: $0.003355 of " +
-                    "$0.006 spent).",
+                "This sandbox was extended by 10 min with the order the user paid at its link " +
+                    "($0.003355; task: $0.003355 of $0.006 spent).",
             ]);
             s.autopay.touch(handle);
             await s.clock.advance(10 * minute, s.autopay);
