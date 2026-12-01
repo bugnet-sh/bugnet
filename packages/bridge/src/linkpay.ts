@@ -152,17 +152,19 @@ function redeemArgs(step: PaymentStep, quoteId: string | undefined): string {
 export function redeemLaterResult(
     step: PaymentStep,
     quoteId: string | undefined,
-    why: "settling" | "unread",
+    why: "settling" | "unread" | "lapsed",
 ): CallToolResult {
     const id = step.orderId;
-    const first =
-        why === "settling"
-            ? `A payment for order ${id} is settling now, so the user must not pay again.`
-            : `Bugnet could not read the payment page of order ${id} just now, so the user ` +
-              "must not pay again before it is checked.";
+    const call = `Call bugnet_redeem with orderId and claim${redeemArgs(step, quoteId)}.`;
     const text =
-        `${first} Call bugnet_redeem with orderId and claim${redeemArgs(step, quoteId)}. ` +
-        "It waits for the payment and goes on once it lands.";
+        why === "lapsed"
+            ? `Bugnet is still checking whether order ${id} was paid. ${call} It finishes the ` +
+              "order if a payment landed, or says it expired unpaid."
+            : (why === "settling"
+                  ? `A payment for order ${id} is settling now, so the user must not pay again.`
+                  : `Bugnet could not read the payment page of order ${id} just now, so the ` +
+                    "user must not pay again before it is checked.") +
+              ` ${call} It waits for the payment and goes on once it lands.`;
     return {
         isError: true,
         content: [{ type: "text", text }],

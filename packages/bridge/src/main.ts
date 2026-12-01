@@ -10,7 +10,7 @@ import { legacyForClaudeCode } from "./era.ts";
 import { bugnetDir, keySigner, runKeyCommand } from "./keyfile.ts";
 import { KeyPayer, routeAllowances } from "./keypay.ts";
 import { type Log, stderrLog } from "./log.ts";
-import { orderStatus, PaidOrders } from "./orders.ts";
+import { orderRead, orderStatus, PaidOrders } from "./orders.ts";
 import { type OrderPayer, PayCli } from "./pay.ts";
 import { RemoteGateway } from "./remote.ts";
 import { runSecurity } from "./secrets/sources.ts";
@@ -103,6 +103,7 @@ async function main(): Promise<number> {
         pins: { payTo: command.signer.payTo, allowancePayTo: command.signer.allowancePayTo },
         orders,
         status: (id, signal) => orderStatus(origin, id, signal),
+        read: (id, signal) => orderRead(origin, id, signal),
     };
     const signer = command.signer;
     // Outlives one server too, so a sandbox is still extended after the client reconnects

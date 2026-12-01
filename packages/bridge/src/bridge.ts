@@ -53,6 +53,8 @@ import {
     afterPaymentText,
     withAfterPayment,
     PaidOrders,
+    lateSettling,
+    type OrderRead,
     type PublicOrderState,
 } from "./orders.ts";
 import {
@@ -91,6 +93,8 @@ export interface BridgePay {
     pins?: PayPins;
     orders: PaidOrders;
     status: (orderId: string, signal: AbortSignal) => Promise<PublicOrderState | null>;
+    // The same page with its deadline, so a settling past it is not taken for a payment
+    read?: (orderId: string, signal: AbortSignal) => Promise<OrderRead | null>;
     sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -267,7 +271,25 @@ function settle(
         orders.drop(step.orderId);
         return withAfterPayment(r, step, true);
     }
+    // Settling may be an unpaid order just past its deadline, so it is never called paid
+    if (refusal === "settling") return result;
     return withAfterPayment(r, step);
+}
+
+// The state, or "late" for a settling read past the order's deadline, or "?" when unreadable
+async function readOrder(
+    pay: BridgePay,
+    orderId: string,
+    signal: AbortSignal,
+    now: number,
+): Promise<PublicOrderState | "late" | "?" | null> {
+    try {
+        if (!pay.read) return await pay.status(orderId, signal);
+        const read = await pay.read(orderId, signal);
+        return lateSettling(read, now) ? "late" : (read?.state ?? null);
+    } catch {
+        return "?";
+    }
 }
 
 export function buildBridgeServer(deps: BridgeDeps): Server {
@@ -517,7 +539,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
             // A payment may have landed or be settling by now, so the page is read once more
             const last =
                 outcome === undefined || outcome === "timeout"
-                    ? await pay.status(paid.orderId, ctx.mcpReq.signal).catch(() => "?" as const)
+                    ? await readOrder(pay, paid.orderId, ctx.mcpReq.signal, deps.now())
                     : outcome;
             await complete();
             if (outcome === "paid" || last === "paid") {
@@ -529,6 +551,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 return paymentStepResult(paid, quoteId, [...lead, closedBy]);
             }
             if (last === "settling") return redeemLaterResult(paid, quoteId, "settling");
+            if (last === "late") return redeemLaterResult(paid, quoteId, "lapsed");
             if (last === "?") return redeemLaterResult(paid, quoteId, "unread");
             if (last === "expired" || last === null || last === "unknown_order") {
                 orders.forget(paid.orderId);
@@ -663,7 +686,9 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         if (holding && holding.state !== "paying") {
             let use = holding.state === "paid";
             if (!use) {
-                const state = await pay.status(holding.orderId, ctx.mcpReq.signal).catch(() => "?");
+                const state = await readOrder(pay, holding.orderId, ctx.mcpReq.signal, deps.now());
+                // A late settling may be an unpaid order, so it is never forwarded as paid
+                if (state === "late") return redeemLaterResult(holding, quoteIdOf(args), "lapsed");
                 if (state === "?" || state === "paid" || state === "settling") use = true;
                 // A payment under manual review may still land, so no new order is opened
                 else if (state === "review") return toolError(unpaidText("closed", holding));

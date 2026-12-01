@@ -4,6 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
     afterPaymentText,
     orderKey,
+    lateSettling,
+    orderRead,
     orderStatus,
     PaidOrders,
     paidOrderTtlMs,
@@ -222,6 +224,34 @@ it("holds a link once issued, but never takes a running poll's place", () => {
     expect(orders.heldFor(k)?.state).toBe("paying");
     orders.holdLink("ord_none");
     expect(orders.step("ord_none")).toBeUndefined();
+});
+
+describe("orderRead and lateSettling", () => {
+    const answer = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
+    const sig = () => AbortSignal.timeout(5_000);
+
+    it("gives the deadline and Payments' clock with the state", async () => {
+        const body = {
+            state: "settling",
+            expiresAt: "2026-12-01T10:00:00.000Z",
+            now: "2026-12-01T10:00:30.000Z",
+        };
+        const read = await orderRead("https://pay.example", "ord_a", sig(), answer(body));
+        expect(read).toEqual({
+            state: "settling",
+            expiresAt: Date.parse(body.expiresAt),
+            now: Date.parse(body.now),
+        });
+        expect(lateSettling(read, 0)).toBe(true);
+        expect(lateSettling({ ...read!, now: Date.parse(body.expiresAt) - 1 }, 0)).toBe(false);
+        // Without Payments' clock the bridge's own decides, and without a deadline nothing is late
+        expect(lateSettling({ state: "settling", expiresAt: 10 }, 10)).toBe(true);
+        expect(lateSettling({ state: "settling" }, 10)).toBe(false);
+        expect(lateSettling({ state: "unpaid", expiresAt: 1, now: 5 }, 5)).toBe(false);
+        expect(
+            await orderRead("https://pay.example", "ord_a", sig(), answer({ state: "paid" })),
+        ).toEqual({ state: "paid" });
+    });
 });
 
 describe("orderStatus", () => {

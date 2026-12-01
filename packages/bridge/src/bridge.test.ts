@@ -3127,3 +3127,89 @@ describe("x402 allowances and the key signer", () => {
         }
     });
 });
+
+describe("settling past an order's deadline", () => {
+    const args = standInArgs;
+    // The gateway's own words when Payments answers settling for a named order
+    const settlingRefusal: CallToolResult = {
+        isError: true,
+        content: [
+            {
+                type: "text",
+                text:
+                    `start: the payment for order ${standInOrder} is still confirming. Call again ` +
+                    "with the same orderId and claim, and do not pay again",
+            },
+        ],
+        structuredContent: { message: "x", orderId: standInOrder, refusal: "settling" },
+    };
+    const gateway = () =>
+        fakeRemote((p) =>
+            (p.arguments as { claim?: string }).claim === undefined
+                ? stepResult()
+                : settlingRefusal,
+        );
+    const late = { state: "settling" as const, expiresAt: testNow - 5_000, now: testNow };
+    const early = { state: "settling" as const, expiresAt: testNow + 60_000, now: testNow };
+    const neutral =
+        `Bugnet is still checking whether order ${standInOrder} was paid. Call bugnet_redeem ` +
+        `with orderId and claim (orderId "${standInOrder}", claim "${standInClaim}", quoteId ` +
+        '"q"). It finishes the order if a payment landed, or says it expired unpaid.';
+
+    it("never calls a late settling a payment at the prompt's last look", async () => {
+        const remote = gateway();
+        const payments = testPayments();
+        const pay = devPay(
+            payments,
+            payingPayer(payments, { pays: false, outcome: { kind: "unknown", by: "pay" } }),
+            { status: async () => "unpaid", read: async () => late },
+        );
+        const b = await bridge({
+            remote,
+            clientName: "claude-code",
+            // The user is away, so the prompt is never answered
+            elicitUrl: (_u, _m, signal) =>
+                new Promise((_r, reject) =>
+                    signal.addEventListener("abort", () => reject(new Error("gone"))),
+                ),
+            deps: { pay, payLinkDialog: false },
+        });
+        const r = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        const text = (r.content as { text: string }[]).map((c) => c.text).join("\n");
+        expect(text).toBe(neutral);
+        expect(text).not.toContain("must not pay again");
+    });
+
+    it("never forwards a held order whose settling read is past its deadline", async () => {
+        const remote = gateway();
+        const payments = testPayments();
+        const pay = devPay(
+            payments,
+            payingPayer(payments, { pays: false, outcome: { kind: "unknown", by: "pay" } }),
+            { status: async () => "unpaid", read: async () => late },
+        );
+        const b = await bridge({ remote, deps: { pay } });
+        await b.client.callTool({ name: "bugnet_start", arguments: args });
+        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        expect((again.content as { text: string }[])[0]!.text).toBe(neutral);
+        // Only the first call reached the gateway, the retry forwarded nothing
+        expect(remote.calls).toHaveLength(1);
+    });
+
+    it("never adds 'is paid' to the gateway's settling refusal", async () => {
+        const remote = gateway();
+        const payments = testPayments();
+        const pay = devPay(
+            payments,
+            payingPayer(payments, { pays: false, outcome: { kind: "unknown", by: "pay" } }),
+            { status: async () => "unpaid", read: async () => early },
+        );
+        const b = await bridge({ remote, deps: { pay } });
+        await b.client.callTool({ name: "bugnet_start", arguments: args });
+        const again = await b.client.callTool({ name: "bugnet_start", arguments: args });
+        const text = (again.content as { text: string }[]).map((c) => c.text).join("\n");
+        expect(remote.calls).toHaveLength(2);
+        expect(text).toBe((settlingRefusal.content[0] as { text: string }).text);
+        expect(text).not.toContain("is paid");
+    });
+});

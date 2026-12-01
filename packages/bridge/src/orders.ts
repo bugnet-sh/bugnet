@@ -284,24 +284,57 @@ export async function readUnsure(
     return state === null ? "unknown_order" : state;
 }
 
-export async function orderStatus(
+// The order's state with its deadline and Payments' clock, when the page gives them
+export interface OrderRead {
+    state: PublicOrderState;
+    expiresAt?: number;
+    now?: number;
+}
+
+export async function orderRead(
     origin: string,
     orderId: string,
     signal: AbortSignal,
     fetchFn: typeof fetch = fetch,
-): Promise<PublicOrderState | null> {
+): Promise<OrderRead | null> {
     const res = await fetchFn(`${origin}/o/${encodeURIComponent(orderId)}/status`, {
         headers: { accept: "application/json" },
         signal: AbortSignal.any([signal, AbortSignal.timeout(statusTimeoutMs)]),
     });
     if (res.status === 404) return null;
     if (res.status === 200) {
-        const body = (await res.json().catch(() => null)) as { state?: unknown } | null;
+        const body = (await res.json().catch(() => null)) as {
+            state?: unknown;
+            expiresAt?: unknown;
+            now?: unknown;
+        } | null;
         if (typeof body?.state === "string" && states.includes(body.state)) {
-            return body.state as PublicOrderState;
+            const at = (v: unknown) => (typeof v === "string" ? Date.parse(v) : NaN);
+            const expiresAt = at(body.expiresAt);
+            const now = at(body.now);
+            return {
+                state: body.state as PublicOrderState,
+                ...(Number.isFinite(expiresAt) ? { expiresAt } : {}),
+                ...(Number.isFinite(now) ? { now } : {}),
+            };
         }
     }
     throw new Error(`order status answered ${res.status}`);
+}
+
+export async function orderStatus(
+    origin: string,
+    orderId: string,
+    signal: AbortSignal,
+    fetchFn: typeof fetch = fetch,
+): Promise<PublicOrderState | null> {
+    return (await orderRead(origin, orderId, signal, fetchFn))?.state ?? null;
+}
+
+// Past the deadline Payments says settling for an unpaid order too, so it is no sign of a payment
+export function lateSettling(read: OrderRead | null, now: number): boolean {
+    if (read?.state !== "settling" || read.expiresAt === undefined) return false;
+    return (read.now ?? now) >= read.expiresAt;
 }
 
 export function afterPaymentText(step: Pick<PaymentStep, "tool" | "orderId" | "claim">): string {
