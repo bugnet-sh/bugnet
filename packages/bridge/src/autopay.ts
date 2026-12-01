@@ -364,7 +364,8 @@ export class Autopay {
             { orderId?: unknown; handle?: unknown } | undefined;
         // Only the gateway names the order it applied, never an argument the agent passed
         const orderId = typeof sc?.orderId === "string" ? sc.orderId : null;
-        const named = isHandle(args.handle) ? args.handle : isHandle(sc?.handle) ? sc.handle : null;
+        // A redeemed start names its new sandbox, so the agent's handle is read only when none is
+        const named = isHandle(sc?.handle) ? sc.handle : isHandle(args.handle) ? args.handle : null;
         const handle = adopted ?? (named !== null && this.owned.has(named) ? named : null);
         if (orderId === null || handle === null) return;
         await this.countOrder(handle, orderId);

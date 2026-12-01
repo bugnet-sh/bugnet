@@ -1802,6 +1802,37 @@ describe("the bridge under autopay", () => {
     });
 
     it.each([
+        ["after its terms were noted", true],
+        ["straight away", false],
+    ])(
+        "books a redeemed start on the sandbox it started, not an owned handle the agent named, %s",
+        async (_n, noted) => {
+            const s = await started();
+            const b = await bridgeWith(s);
+            const before = await s.tasks.totals(handleTask(handle));
+            const theirs = "sbx_" + "b".repeat(26);
+            s.remote.orders.set("ord_theirs", { paid: false, applied: false, kind: "start" });
+            s.remote.handles.set("ord_theirs", theirs);
+            const args = { quoteId: "q", packageId: "small-10m", confirmPriceUsd: "0.05" };
+            if (noted) {
+                await b.client.callTool({
+                    name: "bugnet_start",
+                    arguments: { ...args, orderId: "ord_theirs", claim },
+                });
+            }
+            s.remote.orders.get("ord_theirs")!.paid = true;
+            const r = await b.client.callTool({
+                name: "bugnet_redeem",
+                arguments: { orderId: "ord_theirs", claim, quoteId: "q", handle },
+            });
+            expect((r.structuredContent as { handle: string }).handle).toBe(theirs);
+            expect(text(r)).not.toContain("Autopay");
+            expect(await s.tasks.totals(handleTask(handle))).toEqual(before);
+            expect(await s.tasks.untied(handle)).toBe(false);
+        },
+    );
+
+    it.each([
         ["its redeem failed at the transport", "redeem"],
         ["the key's answer was unsure", "unsure"],
     ] as const)(
