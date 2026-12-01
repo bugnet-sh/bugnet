@@ -813,7 +813,11 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         // One extension of a sandbox at a time, the agent's after autopay's running check
         const release =
             deps.autopay && req.params.name === "bugnet_extend"
-                ? await deps.autopay.agentExtend(req.params.arguments?.handle)
+                ? await deps.autopay.agentExtend(
+                      req.params.arguments?.handle,
+                      () => progress.note("waiting for autopay's extension of this sandbox"),
+                      ctx.mcpReq.signal,
+                  )
                 : undefined;
         try {
             result =

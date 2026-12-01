@@ -1437,13 +1437,18 @@ describe("the bridge under autopay", () => {
         });
         const checking = s.clock.advance(checkAt, s.autopay);
         await reached;
-        const agent = b.client.callTool({
-            name: "bugnet_extend",
-            arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
-        });
+        const notes: string[] = [];
+        const agent = b.client.callTool(
+            {
+                name: "bugnet_extend",
+                arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+            },
+            { onprogress: (p) => notes.push(p.message ?? "") },
+        );
         await settle();
         // The agent's call waits, so no second order is opened while autopay pays the first
         expect(names(s)).toEqual(["bugnet_status", "bugnet_extend"]);
+        expect(notes).toEqual(["waiting for autopay's extension of this sandbox"]);
         s.payer.reached = undefined;
         gate.open();
         await checking;
@@ -1459,6 +1464,36 @@ describe("the bridge under autopay", () => {
             ["bugnet_extend", "ord_extend2"],
         ]);
         expect(s.box.deadline).toBe(testNow + 30 * minute);
+    });
+
+    it("lets the agent cancel its extension while it waits behind a check", async () => {
+        const s = await started();
+        const b = await bridgeWith(s);
+        const gate = latch();
+        s.payer.open = gate.promise;
+        const reached = new Promise<void>((resolve) => {
+            s.payer.reached = resolve;
+        });
+        const checking = s.clock.advance(checkAt, s.autopay);
+        await reached;
+        const cancel = new AbortController();
+        const agent = b.client.callTool(
+            {
+                name: "bugnet_extend",
+                arguments: { handle, packageId: "small-10m-more", confirmPriceUsd: "0.003355" },
+            },
+            { signal: cancel.signal },
+        );
+        await settle();
+        cancel.abort();
+        await expect(agent).rejects.toThrow();
+        s.payer.reached = undefined;
+        gate.open();
+        await checking;
+        // The cancelled call sent nothing, and holds no later check off
+        expect(names(s)).toEqual(["bugnet_status", "bugnet_extend", "bugnet_extend"]);
+        await s.clock.advance(10 * minute, s.autopay);
+        expect(s.payer.calls).toHaveLength(2);
     });
 
     it("skips its check while the agent's own extension is under way, and reads the deadline again", async () => {

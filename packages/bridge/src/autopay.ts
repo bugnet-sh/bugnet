@@ -25,6 +25,7 @@ import {
     payRefusal,
     paymentStep,
     priceMicros,
+    progressEveryMs,
     usdText,
     type PaidTool,
     type PaymentStep,
@@ -154,6 +155,9 @@ function movedNothing(o: PayOutcome): boolean {
     if (o.kind === "unavailable" && (o.reason === "start" || o.reason === "no_curl")) return true;
     return o.reason.startsWith("key_") && o.reason !== "key_busy";
 }
+
+// Read afresh each time, since a check ends and clears it while a caller waits
+const running = (t: { checking: Promise<void> | null }): Promise<void> | null => t.checking;
 
 // The key's refusals of the order itself, which no later try of the same terms passes
 const lasting: ReadonlySet<string> = new Set([
@@ -779,10 +783,30 @@ export class Autopay {
     }
 
     // An agent's extension of a watched sandbox waits for a running check, then holds checks off
-    async agentExtend(handle: unknown): Promise<() => void> {
+    async agentExtend(
+        handle: unknown,
+        waiting: () => void,
+        signal: AbortSignal,
+    ): Promise<() => void> {
         const t = isHandle(handle) ? this.tracked.get(handle) : undefined;
         if (!t) return () => {};
-        while (t.checking) await t.checking;
+        if (t.checking) {
+            const aborted = new Promise<void>((resolve) => {
+                signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            waiting();
+            // Progress keeps a client with a fixed tool timeout from giving up while it waits
+            const ticker = setInterval(waiting, progressEveryMs);
+            ticker.unref();
+            try {
+                for (let c = running(t); c !== null && !signal.aborted; c = running(t)) {
+                    await Promise.race([c, aborted]);
+                }
+            } finally {
+                clearInterval(ticker);
+            }
+            signal.throwIfAborted();
+        }
         t.agentExtends += 1;
         let done = false;
         return () => {
@@ -792,7 +816,6 @@ export class Autopay {
         };
     }
 
-    // An extension of this sandbox paid or being paid, which may not have moved the deadline yet
     // Paying, paid, or maybe paid, any of these means no second order may open for the sandbox
     private async underWay(handle: string, t: Tracked, list: unknown): Promise<boolean> {
         if (t.agentExtends > 0) {
