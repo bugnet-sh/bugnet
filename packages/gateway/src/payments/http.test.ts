@@ -96,7 +96,14 @@ describe("HttpPayments.order", () => {
             payUrl: "https://pay.bugnet.sh/o/ord_1",
             paymentRequired: { x402Version: 2, accepts: [] },
         },
-        { status: "refused", orderId: "ord_1", reason: "settling", retryAfterSeconds: 3 },
+        // The stored order's kind, which older Payments leaves out
+        {
+            status: "refused",
+            orderId: "ord_1",
+            reason: "settling",
+            retryAfterSeconds: 3,
+            kind: "extend",
+        },
     ])("returns a 200 $status answer as it came", async (body) => {
         const { client } = await payments({ status: 200, body });
         expect(await client.order(req, sig())).toEqual(body);

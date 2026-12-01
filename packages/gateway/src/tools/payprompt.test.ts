@@ -32,7 +32,7 @@ import {
     type TestPayments,
 } from "../testing/harness.ts";
 import { serviceId, type X402Method } from "../x402/lines.ts";
-import type { AwaitingPayment, OrderRequest, OrderResult } from "../payments/port.ts";
+import type { AwaitingPayment, OrderRequest, OrderResult, RefusedOrder } from "../payments/port.ts";
 import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { withToolCall } from "../request.ts";
 import {
@@ -73,6 +73,8 @@ interface Run {
     clock: { now: number };
     // False answers as Payments f88af40, whose payment steps name no expiry
     expiry: boolean;
+    // False answers as Payments f88af40, whose refusals name no order kind
+    kinds: boolean;
 }
 
 const servers: Server[] = [];
@@ -89,9 +91,17 @@ async function run(
     toml = "",
 ): Promise<Run> {
     const clock = { now: testNow };
-    const hooks: { answer?: Run["answer"]; expiry: boolean } = { expiry: true };
+    const hooks: { answer?: Run["answer"]; expiry: boolean; kinds: boolean } = {
+        expiry: true,
+        kinds: true,
+    };
     const ledger = async (req: OrderRequest): Promise<OrderResult> => {
         const a = await payments.dev.order(req);
+        if (!hooks.kinds && a.status === "refused") {
+            const plain: Partial<RefusedOrder> = { ...a };
+            delete plain.kind;
+            return plain as RefusedOrder;
+        }
         if (hooks.expiry || a.status !== "payment_required") return a;
         const plain: Partial<AwaitingPayment> = { ...a };
         delete plain.expiresAt;
@@ -185,6 +195,12 @@ async function run(
         },
         get expiry() {
             return hooks.expiry;
+        },
+        set kinds(on) {
+            hooks.kinds = on;
+        },
+        get kinds() {
+            return hooks.kinds;
         },
     };
     client.setRequestHandler("elicitation/create", async (req) => {
@@ -831,21 +847,44 @@ describe("a redeem that follows the neutral answer", () => {
         expect(later.text).toBe(expired(id, "bugnet_x402_budget"));
     });
 
-    it.each([
-        ["an extension", "bugnet_extend"],
-        ["a start", "bugnet_start"],
-    ])("names %s's own tool once it lapsed", async (_n, tool) => {
+    // An order of each kind, unpaid until past its life, then redeemed with one Payments request
+    async function lapsed(tool: string, kinds: boolean) {
         const r = await run("node", () => {});
-        const first = tool === "bugnet_extend" ? await extend(r) : await start(r);
+        r.kinds = kinds;
+        const first =
+            tool === "bugnet_extend"
+                ? await extend(r)
+                : tool === "bugnet_start"
+                  ? await start(r)
+                  : await fund(r);
         const id = first.structured.orderId as string;
         r.clock.now = testNow + 16 * 60_000;
+        const sent = r.payments.orders.length;
         const res = await callTool(r.client, "bugnet_redeem", {
             orderId: id,
             claim: first.structured.claim,
-            ...(tool === "bugnet_extend" ? { handle: testHandle } : {}),
+            ...(tool === "bugnet_start" ? {} : { handle: testHandle }),
         });
-        expect(res.text).toBe(expired(id, tool));
-    });
+        return { id, res, requests: r.payments.orders.length - sent };
+    }
+
+    it.each(["bugnet_start", "bugnet_extend", "bugnet_x402_budget"])(
+        "names %s for its own lapsed order, from the kind Payments sends",
+        async (tool) => {
+            const { id, res, requests } = await lapsed(tool, true);
+            expect(res.text).toBe(expired(id, tool));
+            expect(requests).toBe(1);
+        },
+    );
+
+    it.each(["bugnet_start", "bugnet_extend", "bugnet_x402_budget"])(
+        "keeps the generic text for a lapsed %s order when Payments sends no kind",
+        async (tool) => {
+            const { id, res, requests } = await lapsed(tool, false);
+            expect(res.text).toBe(expired(id, "bugnet_start or bugnet_extend"));
+            expect(requests).toBe(1);
+        },
+    );
 });
 
 describe("the tool limit while the call holds", () => {

@@ -312,6 +312,7 @@ describe("DevPayments x402 ledger", () => {
             orderId: a2.orderId,
             reason: "allowance_ceiling",
             refundPending: true,
+            kind: "allowance",
         };
         expect(await d.order({ orderId: a2.orderId, claim: c2 })).toEqual(refused);
         expect(await d.order({ orderId: a2.orderId, claim: c2 })).toEqual(refused);
@@ -623,6 +624,7 @@ describe("DevPayments x402 ledger", () => {
             status: "refused",
             orderId: id,
             reason: "idempotency_conflict",
+            kind: "allowance",
         });
         const same = await d.order(
             allowance({
@@ -644,7 +646,7 @@ describe("DevPayments x402 ledger", () => {
                 claim,
                 x402: { services: [pin({ maxPriceMicros: 20_000 })] },
             }),
-        ).toEqual({ status: "refused", orderId: id, reason: "terms_mismatch" });
+        ).toEqual({ status: "refused", orderId: id, reason: "terms_mismatch", kind: "allowance" });
     });
 
     it("refuses at settle with refundPending when the account closed between create and pay", async () => {
@@ -664,6 +666,7 @@ describe("DevPayments x402 ledger", () => {
             orderId: b.orderId,
             reason: "sandbox_ended",
             refundPending: true,
+            kind: "allowance",
         });
     });
 
@@ -759,6 +762,7 @@ describe("DevPayments order life and payment steps", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "order_expired",
+            kind: "allowance",
         });
         expect(d.status(a.orderId).body.state).toBe("expired");
         expect((await d.order({ orderId: s.orderId, claim: s.claim as string })).status).toBe(

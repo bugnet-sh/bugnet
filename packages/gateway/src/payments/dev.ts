@@ -282,10 +282,22 @@ export class DevX402Ledger {
         let a = this.accounts.get(key);
         const allowance = req.allowanceMicros ?? 0;
         if (a && a.state !== "open") {
-            return { status: "refused", orderId, reason: "sandbox_ended", refundPending: true };
+            return {
+                status: "refused",
+                orderId,
+                reason: "sandbox_ended",
+                refundPending: true,
+                kind: req.kind,
+            };
         }
         if ((a?.funded ?? 0) + allowance > this.terms.maxAllowancePerSandboxMicros) {
-            return { status: "refused", orderId, reason: "allowance_ceiling", refundPending: true };
+            return {
+                status: "refused",
+                orderId,
+                reason: "allowance_ceiling",
+                refundPending: true,
+                kind: req.kind,
+            };
         }
         if (!a) {
             a = {
@@ -659,7 +671,7 @@ export class DevPayments implements Payments {
     }
 
     private refuse(o: StoredOrder, reason: RefusalReason): RefusedOrder {
-        return { status: "refused", orderId: o.orderId, reason };
+        return { status: "refused", orderId: o.orderId, reason, kind: o.kind };
     }
 
     // Follows Payments' handleOrderRequest, with the pay link standing in for the chain

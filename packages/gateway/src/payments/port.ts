@@ -278,6 +278,8 @@ export interface RefusedOrder {
     // Only pin_refused
     serviceId?: string;
     pinReason?: string;
+    // The stored order's kind on a refusal that names the order, which older Payments leaves out
+    kind?: OrderKind;
 }
 
 export type OrderResult = AwaitingPayment | PaidOrder | PaidAllowanceOrder | RefusedOrder;

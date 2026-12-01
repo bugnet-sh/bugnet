@@ -236,28 +236,6 @@ function unsureOrder(orderId: string, again: string, claim: string, settling: bo
     );
 }
 
-// Refusals that ask for a new order from the paid tool that made this one
-const spentReasons: ReadonlySet<string> = new Set(["order_expired", "payment_late"]);
-
-// A refusal names no kind, and Payments refuses a look naming the wrong kind as terms_mismatch
-async function makerOf(
-    deps: Deps,
-    request: ClaimOrderRequest,
-    budget: Budget,
-): Promise<OrderTool | undefined> {
-    const wrong = (kind: OrderKind) =>
-        deps.payments.order({ ...request, kind }, budget.signal(5_000)).then(
-            (r) => r.status === "refused" && r.reason === "terms_mismatch",
-            () => null,
-        );
-    const [notAllowance, notExtend] = await Promise.all([wrong("allowance"), wrong("extend")]);
-    // Only a wrong kind proves Payments compared kinds, so no mismatch at all tells nothing
-    if (notAllowance && notExtend) return "bugnet_start";
-    if (notAllowance && notExtend === false) return "bugnet_extend";
-    if (notAllowance === false && notExtend) return "bugnet_x402_budget";
-    return undefined;
-}
-
 // A client that shows a pushed URL prompt gets the link as one, unless the call carried a payment
 export function promptsForPay(payment: unknown, claim: string | undefined): claim is string {
     return payment === undefined && claim !== undefined && takesUrlPrompts();
@@ -390,10 +368,11 @@ export async function redeemOrder(
             if (unsure && settling(order)) {
                 throw unsureOrder(order.orderId ?? orderId, again, claim, true);
             }
-            const origin =
-                opts.maker ??
-                opts.origin ??
-                (spentReasons.has(order.reason) ? await makerOf(deps, request, budget) : undefined);
+            // Newer Payments names the stored order's kind, older Payments leaves the generic text
+            const kind = order.kind;
+            const named =
+                kind !== undefined && Object.hasOwn(makers, kind) ? makers[kind] : undefined;
+            const origin = opts.maker ?? opts.origin ?? named;
             throw refusalError(order, "redeem", "bugnet_redeem", {
                 sentOrderId: orderId,
                 handleSent: handle !== undefined,

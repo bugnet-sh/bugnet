@@ -204,16 +204,19 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "idempotency_conflict",
+            kind: "start",
         });
         expect(await dev.order({ ...start, packageId: "small-30m", orderId: a.orderId })).toEqual({
             status: "refused",
             orderId: a.orderId,
             reason: "terms_mismatch",
+            kind: "start",
         });
         expect(await dev.order({ orderId: a.orderId, claim: a.claim!, handleSha256 })).toEqual({
             status: "refused",
             orderId: a.orderId,
             reason: "terms_mismatch",
+            kind: "start",
         });
     });
 
@@ -229,7 +232,13 @@ describe("DevPayments asking for payment", () => {
             "claim",
         );
         clock.now += devUnpaidTtlMs;
-        const expired = { status: "refused", orderId: a.orderId, reason: "order_expired" };
+        const expired = {
+            status: "refused",
+            orderId: a.orderId,
+            reason: "order_expired",
+            // Newer Payments names the stored order's kind on a refusal that names the order
+            kind: "start",
+        };
         expect(await dev.order({ orderId: a.orderId, claim: a.claim! })).toEqual(expired);
         expect(await dev.order({ ...start, orderId: a.orderId })).toEqual(expired);
     });
@@ -245,11 +254,13 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "paid_claim_required",
+            kind: "start",
         });
         expect(await dev.order({ orderId: a.orderId, claim: "x".repeat(43) })).toEqual({
             status: "refused",
             orderId: a.orderId,
             reason: "claim_mismatch",
+            kind: "start",
         });
         const r = await dev.order({ orderId: a.orderId, claim: a.claim! });
         expect(r).toEqual({
@@ -278,6 +289,7 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "token_expired",
+            kind: "start",
         });
     });
 
@@ -310,18 +322,29 @@ describe("DevPayments asking for payment", () => {
                 idempotencyKey: key16,
                 payment: { accepted: { extra: {} } },
             }),
-        ).toEqual({ status: "refused", orderId: a.orderId, reason: "payment_order_mismatch" });
+        ).toEqual({
+            status: "refused",
+            orderId: a.orderId,
+            reason: "payment_order_mismatch",
+            kind: "start",
+        });
         expect(dev.status(a.orderId).body.state).toBe("unpaid");
         // As Payments' pay route, which checks the memo of any payment for an unpaid order
         expect(
             await dev.order({ ...start, orderId: a.orderId, payment: { accepted: { extra: {} } } }),
-        ).toEqual({ status: "refused", orderId: a.orderId, reason: "payment_order_mismatch" });
+        ).toEqual({
+            status: "refused",
+            orderId: a.orderId,
+            reason: "payment_order_mismatch",
+            kind: "start",
+        });
         expect(dev.status(a.orderId).body.state).toBe("unpaid");
         const elsewhere = { accepted: { extra: { memo: `ord_${"c".repeat(26)}` } } };
         expect(await dev.order({ ...start, orderId: a.orderId, payment: elsewhere })).toEqual({
             status: "refused",
             orderId: a.orderId,
             reason: "payment_order_mismatch",
+            kind: "start",
         });
     });
 
@@ -340,12 +363,14 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "claim_mismatch",
+            kind: "start",
         });
         expect(dev.status(a.orderId).body.state).toBe("paid");
         expect(await dev.order({ ...start, orderId: a.orderId, payment })).toEqual({
             status: "refused",
             orderId: a.orderId,
             reason: "paid_claim_required",
+            kind: "start",
         });
         expect(
             await dev.order({ ...start, orderId: a.orderId, payment, idempotencyKey: key16 }),
@@ -363,6 +388,7 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: a.orderId,
             reason: "paid_claim_required",
+            kind: "start",
         };
         expect(await dev.order({ ...start, payment: other, idempotencyKey: key16 })).toEqual(
             refusedAgain,
@@ -383,12 +409,18 @@ describe("DevPayments asking for payment", () => {
             status: "refused",
             orderId: c.orderId,
             reason: "paid_claim_required",
+            kind: "start",
         });
         const b = created(await dev.order(start));
         dev.pay(b.orderId);
         expect(
             await dev.order({ ...start, payment: { accepted: { extra: { memo: b.orderId } } } }),
-        ).toEqual({ status: "refused", orderId: b.orderId, reason: "paid_claim_required" });
+        ).toEqual({
+            status: "refused",
+            orderId: b.orderId,
+            reason: "paid_claim_required",
+            kind: "start",
+        });
     });
 
     it("refuses an orderId or memo it does not know", async () => {
