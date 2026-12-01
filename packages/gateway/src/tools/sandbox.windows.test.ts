@@ -121,9 +121,6 @@ const start = (deps: Deps, p: Record<string, unknown> = {}) => ({
     ...p,
 });
 
-const offText =
-    "start: this server sells 10 min per payment now, so nothing was charged. Call " +
-    "bugnet_start without minutes, then bugnet_extend if the work runs over.";
 const notYet = (w: number) =>
     `start: one payment for ${w} min is not available yet, so nothing was charged. Call ` +
     "bugnet_start without minutes for 10 min, then bugnet_extend if the work runs over.";
@@ -137,8 +134,8 @@ async function startProps(client: Client): Promise<Props> {
 }
 
 describe("bugnet_start while payment windows are off", () => {
-    it("starts as before when minutes is left out or within the package", async () => {
-        for (const minutes of [undefined, 5, 10]) {
+    it("starts as before whatever minutes it is given, as main does", async () => {
+        for (const minutes of [undefined, 5, 10, 60]) {
             const { client, deps, payments, seen } = await setup({ toml: "" });
             const args = start(deps, minutes === undefined ? {} : { minutes });
             const r = await callTool(client, "bugnet_start", args, { toolUseId: "toolu_off_1" });
@@ -155,26 +152,36 @@ describe("bugnet_start while payment windows are off", () => {
                 },
             ]);
             expect(tokenClaims(seen.create?.orderToken ?? "")).not.toHaveProperty("minutes");
+            expect(r.structured).not.toHaveProperty("minutes");
         }
     });
 
-    it("says the server sells the package's own minutes for a longer ask", async () => {
-        const { client, deps, payments, seen } = await setup({ toml: "" });
-        const r = await callTool(client, "bugnet_start", start(deps, { minutes: 60 }));
-        expect(r.isError).toBe(true);
-        expect(r.text).toBe(offText);
-        expect(seen.prices.map((p) => p.minutes)).toEqual([0]);
-        expect(payments.orders).toEqual([]);
-    });
-
-    it("takes minutes but describes neither it nor a window", async () => {
-        const { client } = await setup({ toml: "" });
-        const props = await startProps(client);
-        expect(props.minutes).toBeDefined();
-        expect(props.minutes?.description).toBeUndefined();
-        expect(props.confirmPriceUsd?.description).toBe(
-            "The package price you told the user as quoted, shown in the approval prompt",
-        );
+    it("lists the tools exactly as main 5dc25ca, with no minutes field and no window", async () => {
+        for (const toml of ["", "[x402]\nenabled = true\n[tools]\nssh = true"]) {
+            const { client } = await setup({ toml });
+            const { tools } = await client.listTools();
+            expect(JSON.stringify(tools)).not.toMatch(/window|"minutes"/i);
+            const props = Object.keys(
+                (
+                    tools.find((t) => t.name === "bugnet_start")?.inputSchema as {
+                        properties: object;
+                    }
+                ).properties,
+            );
+            expect(props).toEqual([
+                "quoteId",
+                "packageId",
+                "confirmPriceUsd",
+                "orderId",
+                "claim",
+                "payment",
+                "x402",
+            ]);
+            const props2 = await startProps(client);
+            expect(props2.confirmPriceUsd?.description).toBe(
+                "The package price you told the user as quoted, shown in the approval prompt",
+            );
+        }
     });
 });
 
@@ -675,7 +682,6 @@ describe("bugnet_start fails closed when the window is not what Payments holds",
     });
 
     it.each([
-        ["windows off", { toml: "" }],
         [
             "no server for the window",
             {

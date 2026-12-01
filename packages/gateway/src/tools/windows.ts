@@ -17,14 +17,6 @@ function startOver(own: number | null): string {
     );
 }
 
-export function windowsOff(own: number): GatewayError {
-    return new GatewayError(
-        "invalid",
-        `start: this server sells ${own} min per payment now, so nothing was charged. ` +
-            startOver(null),
-    );
-}
-
 export function windowNotOpen(minutes: number, own: number): GatewayError {
     return new GatewayError(
         "invalid",

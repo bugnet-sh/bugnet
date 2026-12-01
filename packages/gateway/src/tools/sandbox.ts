@@ -113,7 +113,6 @@ import {
     windowNotOpen,
     windowPriceChanged,
     windowRefusedAtStart,
-    windowsOff,
 } from "./windows.ts";
 
 export { describeSize } from "./quote.ts";
@@ -249,49 +248,41 @@ function startInput(x402: boolean, windows: boolean) {
             spendPerMinuteUsd: usdText.optional(),
         })
         .optional();
-    return z
-        .object({
-            quoteId: z.string().max(200).describe("quoteId from bugnet_quote or bugnet_assess"),
-            packageId: z.string().max(100),
-            confirmPriceUsd: z
-                .string()
-                .max(20)
-                .describe(
-                    windows
-                        ? `The package price you told the user as quoted, ${windowPrice}, shown ` +
-                              "in the approval prompt"
-                        : "The package price you told the user as quoted, shown in the approval " +
-                              "prompt",
-                ),
-            // With windows off a longer ask is refused, so the model reads nothing about it
-            minutes: windows
-                ? z.number().int().min(1).max(1440).optional().describe(minutesWords(x402))
-                : z.number().int().min(1).max(1440).optional(),
-            orderId: z
-                .string()
-                .max(200)
-                .optional()
-                .describe("orderId from an earlier payment step"),
-            claim: claimInput
-                .optional()
-                .describe("claim from the payment step, sent with its orderId"),
-            payment: z
-                .unknown()
-                .optional()
-                .describe("x402 PaymentPayload for this order if your wallet tool produced one"),
-            x402: x402
-                ? field.describe(
-                      "Only when a missing key is already known and the user agreed to the " +
-                          "allowance, each service and the total. confirmPriceUsd then includes " +
-                          (windows ? `the package price, ${windowPrice},` : "the package,") +
-                          " the allowance and a one-time $0.003 fee",
-                  )
-                : field,
-        })
-        .refine((a) => a.claim === undefined || a.orderId !== undefined, {
-            message: "claim goes with the orderId of its payment step",
-            path: ["claim"],
-        });
+    const object = z.object({
+        quoteId: z.string().max(200).describe("quoteId from bugnet_quote or bugnet_assess"),
+        packageId: z.string().max(100),
+        confirmPriceUsd: z
+            .string()
+            .max(20)
+            .describe(
+                windows
+                    ? `The package price you told the user as quoted, ${windowPrice}, shown ` +
+                          "in the approval prompt"
+                    : "The package price you told the user as quoted, shown in the approval " +
+                          "prompt",
+            ),
+        minutes: z.number().int().min(1).max(1440).optional().describe(minutesWords(x402)),
+        orderId: z.string().max(200).optional().describe("orderId from an earlier payment step"),
+        claim: claimInput.optional().describe("claim from the payment step, sent with its orderId"),
+        payment: z
+            .unknown()
+            .optional()
+            .describe("x402 PaymentPayload for this order if your wallet tool produced one"),
+        x402: x402
+            ? field.describe(
+                  "Only when a missing key is already known and the user agreed to the " +
+                      "allowance, each service and the total. confirmPriceUsd then includes " +
+                      (windows ? `the package price, ${windowPrice},` : "the package,") +
+                      " the allowance and a one-time $0.003 fee",
+              )
+            : field,
+    });
+    // With windows off the listing is the one before windows, and a minutes sent is dropped
+    const listed = windows ? object : (object.omit({ minutes: true }) as unknown as typeof object);
+    return listed.refine((a) => a.claim === undefined || a.orderId !== undefined, {
+        message: "claim goes with the orderId of its payment step",
+        path: ["claim"],
+    });
 }
 
 type StartArgs = z.infer<ReturnType<typeof startInput>>;
@@ -439,7 +430,7 @@ async function priceWindow(
     lost: GatewayError | null,
 ): Promise<QuotedPackage> {
     if (minutes === undefined || minutes <= own.minutes) return own;
-    if (!deps.config.payments.windows) throw lost ?? windowsOff(own.minutes);
+    if (!deps.config.payments.windows) return own;
     if (own.minutes <= 0) throw lost ?? windowNotOpen(minutes, own.minutes);
     const paid = Math.ceil(minutes / own.minutes) * own.minutes;
     let o: PackageOption;
