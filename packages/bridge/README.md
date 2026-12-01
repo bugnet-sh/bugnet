@@ -115,9 +115,13 @@ call_timeout = "5m"                         # longest wait for one tool call, re
 secrets_timeout = "30s"                     # longest wait to store one secret
 pay_command = "pay"                         # the pay CLI that pays from this machine, "" for none
 pay_origin = "https://pay.bugnet.sh"        # the only pay link origin it pays, https or http on this machine
-pay_link_dialog = false                     # true opens pay links in the client's URL dialog, which waits for a click
-pay_open_browser = "auto"                   # opens the pay page after pay did not pay: "auto", true or false
+pay_link_dialog = false                     # 2026-protocol clients only, true shows pay links in their URL dialog
+pay_open_browser = "auto"                   # opens the pay page after pay did not pay, "auto", true or false
 ```
+
+`pay_link_dialog` matters only for clients on the 2026 protocol. A client on 2025-11-25 that takes
+URL prompts, Claude Code among them, always gets the pay prompt that closes itself, described in
+[When pay does not pay](#when-pay-does-not-pay).
 
 The bridge refuses plain `http` to any other machine, so a sandbox handle never crosses the
 network unencrypted. It logs to stderr, and its logs never hold a secret's value.
@@ -163,8 +167,10 @@ any Solana wallet holding USDC.
   as its own prompt in the same call. Accept it and pay in the browser. Once the payment lands the
   prompt closes by itself and the call goes on to start the sandbox, add the time or fund the
   allowance, with no step for the agent. The bridge watches the order for up to 10 minutes. If you
-  close the prompt, or the time runs out, the agent gets the link to show you. Claude Code closes
-  such a prompt by itself only on the 2025-11-25 protocol, so the bridge serves it that protocol.
+  close the prompt, or the time runs out, it looks at the order once more: a paid order still
+  starts, a payment still settling is reported so that nobody pays twice, and an unpaid order goes
+  back to the agent with the link to show you. Claude Code closes such a prompt by itself only on
+  the 2025-11-25 protocol, so the bridge serves it that protocol.
 - **Other clients** get the payment step for the agent to show you. It starts with one line saying
   why pay did not pay, when pay tried, then `Pay $X USDC here: <link>`. The agent then calls
   `bugnet_redeem`: its first call waits 20 seconds and, if you have not paid yet, gives the link
@@ -172,16 +178,24 @@ any Solana wallet holding USDC.
   `pay_link_dialog = true`, a client on the 2026 protocol that can open links shows the link in
   its own dialog instead, and goes on only once you answer that dialog.
 
-The order stays held on its link for 30 minutes. Calling the same tool again with the same terms
-(the package, and a start's `minutes`) gives you the same order and link, never a second order or
-a second Touch ID.
+The order stays held on its link until it expires: 15 minutes for an unpaid order, 5 for an x402
+allowance. Until then, calling the same tool again with the same terms (the package, and a start's
+window, where no `minutes` and `minutes = 10` are the same and 25 counts as 30) gives you the same
+order and link, never a second order or a second Touch ID, and pay is not run for that order
+again. Once it has expired, the next call opens a new order and pay asks once for it.
 
 With `pay_open_browser` on, the bridge also opens that link in your default browser, once per
-order, when a client without the prompt gets the payment step. `"auto"`, the default, is on for a
-Mac desktop: macOS, neither `SSH_CONNECTION` nor `SSH_TTY` set, and `CI` unset. `true` turns it on
-anywhere `open` or `xdg-open` exists, and `false` turns it off. It opens a link only after pay has
-finished with the order, and only a link on `pay_origin` at the order's own path, run without a
-shell.
+order. A client without the prompt gets it at once. With the prompt, it opens only if you have
+not answered the prompt 15 seconds after it appeared, and never after you accepted it (the client
+opens the link then) or closed it. It opens a link only after pay has finished with the order,
+and only a link on `pay_origin` at the order's own path, run without a shell.
+
+`"auto"`, the default, is on only at a Mac desktop: macOS, neither `SSH_CONNECTION` nor `SSH_TTY`
+set, `CI` unset, and a desktop login session (`/bin/launchctl managername` answers `Aqua`; over SSH
+it answers `Background`). Many clients start the bridge with only a few environment variables, so
+the SSH and CI variables may not reach it, and the desktop check is what still keeps a page from
+opening on a screen you are not at. `true` turns it on anywhere `open` or `xdg-open` exists.
+`pay_open_browser = false` is the reliable way to turn it off.
 
 ### Paying from a local wallet file
 

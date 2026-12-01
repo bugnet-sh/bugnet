@@ -244,15 +244,36 @@ bridge pays it with the `pay` CLI (`src/pay.ts`). It checks that the pay link is
 `pay mcp --allow-origin <pay_origin> --allow-network mainnet --max-payment <confirmPriceUsd>` with
 every `PAY_*` variable and `NO_DNA` removed and no client capabilities, so pay asks for Touch ID and
 fails closed without it. It pays an order at most once, keeps a paid order it could not use for 30
-minutes (`src/orders.ts`) and uses it before opening a new order for the same package.
-`pay_command = ""` turns pay off. `BUGNET_LIVE_PAY=1 pnpm test packages/bridge/src/pay.live.test.ts`
-runs the real `pay`.
+minutes (`src/orders.ts`) and uses it before opening a new order for the same terms: the package
+and, for a start, its window (`minutes` rounded up to whole packages as the gateway does, or the
+window the payment step names). `pay_command = ""` turns pay off.
+`BUGNET_LIVE_PAY=1 pnpm test packages/bridge/src/pay.live.test.ts` runs the real `pay`.
 
-Without `pay`, or after pay could not start, the payment step leads with the pay link for the
-agent to show in its reply (`src/linkpay.ts`). The first `bugnet_redeem` of that order waits
-20 s and, if it is still unpaid, returns the link again. Each later redeem polls
-`/o/<orderId>/status` every 2.5 s for up to 10 minutes. `pay_link_dialog = true` opens the link
-in a URL dialog instead, for clients that declare URL elicitation.
+Every payment step the wallet on this computer does not pay goes to `linkPath` in `src/bridge.ts`:
+pay absent or off, Touch ID cancelled or unanswered, any pay, key signer or Payments refusal, a
+`price`, `pay_to` or `network` check, or an order pay already tried. A step whose link fails the
+`origin`, `path` or `memo` check is returned unchanged and never held. When the wallet tried, the
+result leads with one line from `src/notpaid.ts` saying why, then `Pay $X USDC here: <link>`
+(`src/linkpay.ts`). The order stays held on its link until it expires, so the next call for the
+same terms gets the same order, and pay never runs on an order whose link was given out.
+
+On a 2025-11-25 connection whose client declares URL elicitation, the link goes out as the
+client's own URL prompt inside the same call. The bridge watches `/o/<orderId>/status`, sends
+`notifications/elicitation/complete` once the order is paid, which closes the prompt, and redeems
+the order. When the user closes the prompt or 10 minutes pass, it reads the page once more before
+it calls the order unpaid. Claude Code closes such a prompt by itself only on 2025-11-25, so
+`src/era.ts` answers its `server/discover` probe with method not found, and Claude Code falls
+back to `initialize` for 2025-11-25. Other clients get the text step. The first `bugnet_redeem`
+of the order waits 20 s and, if it is still unpaid, returns the link again, and each later redeem
+polls the page every 2.5 s for up to 10 minutes. `pay_link_dialog = true` matters only for
+2026-protocol clients that declare URL elicitation, and opens the link in their URL dialog, which
+goes on once the user answers it.
+
+`pay_open_browser` (`"auto"`, `true` or `false`, `src/browser.ts`) opens the order's pay page in
+the default browser once per order, only after pay's run and the link checks: at once for a client
+without the prompt, and for a prompt the user has not answered 15 s after it appeared. Auto means
+macOS with no `SSH_CONNECTION`, `SSH_TTY` or `CI` in the environment and a desktop login session,
+which `/bin/launchctl managername` names `Aqua`.
 
 With `pay_signer = "key"` the bridge signs payments itself from a local wallet file or from the
 variable `wallet_env` names, read from the working directory's `.env` or the environment at each

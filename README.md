@@ -351,9 +351,13 @@ goes on by itself. This works in every client, claude.ai included.
 Desktop extension, the bridge pays the order with [`pay`](https://pay.sh) on your computer, and
 you approve each payment with Touch ID. It pays only links on `pay.bugnet.sh`, only on Solana
 mainnet, and never more than the price you approved.
-The result: one approval click plus Touch ID. Without `pay`, the payment step leads with the pay
-link, and the agent shows it to you. `bugnet_redeem` then waits for your payment, up to 10
-minutes. With `pay_link_dialog = true`, a client that can open links shows it in its own dialog.
+The result: one approval click plus Touch ID. When pay does not pay, for example after you cancel
+Touch ID, and always without `pay`, you pay the same order at its link instead, and the bridge
+says why pay did not pay. Claude Code shows the link as its own prompt, which closes by itself
+once you have paid, and the sandbox starts. Other clients get the link for the agent to show you,
+and `bugnet_redeem` then waits for your payment, up to 10 minutes. At a Mac desktop the bridge
+also opens the pay page in your browser, unless you set `pay_open_browser = false`. The
+[bridge README](packages/bridge/README.md#when-pay-does-not-pay) has the details.
 
 **Unpaid and unused orders.** An unpaid order expires after 15 minutes, and nothing is charged. A
 paid order that starts no sandbox within 30 minutes is refunded.

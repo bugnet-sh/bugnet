@@ -60,7 +60,7 @@ const settingsSchema = z
         secrets_timeout: duration.prefault("30s"),
         pay_command: z.string().max(4096).default("pay"),
         pay_origin: payOrigin,
-        // The client's URL dialog waits for a click, so by default the agent shows the link
+        // Only 2026 clients read it, as 2025 ones that take URL prompts get the closing prompt
         pay_link_dialog: z.boolean().default(false),
         // After this computer's wallet did not pay, auto opens the pay page on a Mac desktop
         pay_open_browser: z.union([z.literal("auto"), z.boolean()]).default("auto"),
