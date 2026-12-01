@@ -37,6 +37,7 @@ import {
     refusalError,
     retryCall,
 } from "./orders.ts";
+import { promptsForPay, redeemWithPrompt } from "./redeem.ts";
 import { paidLine, paymentTxUrl } from "./session.ts";
 import { describeSize } from "./sandbox.ts";
 
@@ -362,6 +363,17 @@ export const registerExtendTool: Register = (server, deps) => {
                     });
                 }
                 if (order.status === "payment_required") {
+                    const held = order.claim ?? args.claim;
+                    if (promptsForPay(payment, held)) {
+                        return await redeemWithPrompt(
+                            deps,
+                            server,
+                            ctx,
+                            order,
+                            { orderId: order.orderId, claim: held, handle: args.handle },
+                            "bugnet_extend",
+                        );
+                    }
                     return paymentRequiredResult(order, {
                         tool: "bugnet_extend",
                         ...(sentId ? { sentOrderId: sentId } : {}),

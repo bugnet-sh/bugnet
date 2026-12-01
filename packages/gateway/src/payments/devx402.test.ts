@@ -11,7 +11,7 @@ import {
 } from "../testing/harness.ts";
 import { handleHash } from "../tools/common.ts";
 import { serviceId, solanaNetwork, usdcAsset, urlParts } from "../x402/lines.ts";
-import { DevPayments, devTerms } from "./dev.ts";
+import { DevPayments, devAllowanceTtlMs, devTerms, devUnpaidTtlMs } from "./dev.ts";
 import {
     allowancePackageId,
     type NewOrderRequest,
@@ -312,6 +312,7 @@ describe("DevPayments x402 ledger", () => {
             orderId: a2.orderId,
             reason: "allowance_ceiling",
             refundPending: true,
+            kind: "allowance",
         };
         expect(await d.order({ orderId: a2.orderId, claim: c2 })).toEqual(refused);
         expect(await d.order({ orderId: a2.orderId, claim: c2 })).toEqual(refused);
@@ -623,6 +624,7 @@ describe("DevPayments x402 ledger", () => {
             status: "refused",
             orderId: id,
             reason: "idempotency_conflict",
+            kind: "allowance",
         });
         const same = await d.order(
             allowance({
@@ -644,7 +646,7 @@ describe("DevPayments x402 ledger", () => {
                 claim,
                 x402: { services: [pin({ maxPriceMicros: 20_000 })] },
             }),
-        ).toEqual({ status: "refused", orderId: id, reason: "terms_mismatch" });
+        ).toEqual({ status: "refused", orderId: id, reason: "terms_mismatch", kind: "allowance" });
     });
 
     it("refuses at settle with refundPending when the account closed between create and pay", async () => {
@@ -664,6 +666,7 @@ describe("DevPayments x402 ledger", () => {
             orderId: b.orderId,
             reason: "sandbox_ended",
             refundPending: true,
+            kind: "allowance",
         });
     });
 
@@ -707,5 +710,67 @@ describe("DevPayments x402 ledger", () => {
             keptMicros: 0,
             txs: [],
         });
+    });
+});
+
+describe("DevPayments order life and payment steps", () => {
+    const requiring = (clock: { now: number }) =>
+        new DevPayments(testOrderSeed, 600_000, () => clock.now, { requirePayment: true });
+
+    it("names the order's kind and allowance on a payment step, as Payments does", async () => {
+        const d = requiring({ now: testNow });
+        const a = await d.order(allowance());
+        expect(a).toEqual(
+            expect.objectContaining({
+                status: "payment_required",
+                kind: "allowance",
+                allowanceMicros: 1_000_000,
+                expiresAt: new Date(testNow + devAllowanceTtlMs).toISOString(),
+            }),
+        );
+        const s = await d.order({
+            kind: "start",
+            packageId: "small-10m",
+            amountMicros: 50_000,
+            description: "d",
+        });
+        expect(s).toEqual(
+            expect.objectContaining({
+                kind: "start",
+                allowanceMicros: 0,
+                expiresAt: new Date(testNow + devUnpaidTtlMs).toISOString(),
+            }),
+        );
+    });
+
+    it("gives an order that carries an allowance Payments' 5-minute life", async () => {
+        const clock = { now: testNow };
+        const d = requiring(clock);
+        const a = await d.order(allowance());
+        const s = await d.order({
+            kind: "start",
+            packageId: "small-10m",
+            amountMicros: 50_000,
+            description: "d",
+        });
+        if (a.status !== "payment_required" || s.status !== "payment_required") {
+            throw new Error("expected payment steps");
+        }
+        expect(devAllowanceTtlMs).toBe(5 * 60_000);
+        clock.now += devAllowanceTtlMs;
+        expect(await d.order({ orderId: a.orderId, claim: a.claim as string })).toEqual({
+            status: "refused",
+            orderId: a.orderId,
+            reason: "order_expired",
+            kind: "allowance",
+        });
+        expect(d.status(a.orderId).body.state).toBe("expired");
+        expect((await d.order({ orderId: s.orderId, claim: s.claim as string })).status).toBe(
+            "payment_required",
+        );
+        clock.now += devUnpaidTtlMs - devAllowanceTtlMs;
+        expect((await d.order({ orderId: s.orderId, claim: s.claim as string })).status).toBe(
+            "refused",
+        );
     });
 });

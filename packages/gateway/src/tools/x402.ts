@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
-import type { CallToolResult, ServerContext } from "@modelcontextprotocol/server";
+import type { CallToolResult, McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { X402ServiceInfo } from "../gen/bugnet/router/v1/router_pb.ts";
 import {
     allowancePackageId,
     paymentMemo,
+    type AwaitingPayment,
     type OrderRequest,
     type OrderResult,
     type PaidAllowanceOrder,
@@ -80,6 +81,7 @@ import {
     type RetryWith,
 } from "./orders.ts";
 import { limitQuotes } from "./quote.ts";
+import { promptsForPay, redeemWithPrompt } from "./redeem.ts";
 
 export const findDescription =
     "Free, read-only. Finds pay-per-call HTTP APIs (x402, paid in USDC on Solana) that code in a " +
@@ -202,6 +204,7 @@ interface Applied {
 
 interface BudgetCall {
     deps: Deps;
+    server: McpServer;
     args: BudgetArgs;
     ctx: ServerContext;
     budget: Budget;
@@ -234,6 +237,8 @@ async function paidRetryOrder(c: BudgetCall, retry: PaidRetry): Promise<Applied 
         order = await ask({ orderId: args.orderId, claim: args.claim, handleSha256: h, ...keyed });
     }
     if (order.status === "payment_required") {
+        const held = order.claim ?? args.claim;
+        if (promptsForPay(payment, held)) return withPrompt(c, order, held);
         return paymentRequiredResult(order, {
             tool: budgetTool,
             sentOrderId: retry.orderId,
@@ -277,6 +282,12 @@ async function paidRetryOrder(c: BudgetCall, retry: PaidRetry): Promise<Applied 
         disable: view.disable,
         hosts: [],
     };
+}
+
+// The allowance is enabled from the paid order, as a paid retry by claim enables it
+function withPrompt(c: BudgetCall, order: AwaitingPayment, claim: string): Promise<CallToolResult> {
+    const args = { orderId: order.orderId, claim, handle: c.args.handle };
+    return redeemWithPrompt(c.deps, c.server, c.ctx, order, args, budgetTool);
 }
 
 // A carried payment may be a resend Payments already settled, so it gets the paid-order text
@@ -423,6 +434,8 @@ async function newOrder(c: BudgetCall): Promise<Applied | CallToolResult> {
             throw unreachable();
         }
         if (order.status === "payment_required") {
+            const held = order.claim ?? args.claim;
+            if (promptsForPay(payment, held)) return withPrompt(c, order, held);
             return paymentRequiredResult(order, {
                 tool: budgetTool,
                 ...(args.orderId ? { sentOrderId: args.orderId } : {}),
@@ -474,6 +487,7 @@ async function newOrder(c: BudgetCall): Promise<Applied | CallToolResult> {
 
 async function runBudget(
     deps: Deps,
+    server: McpServer,
     args: BudgetArgs,
     ctx: ServerContext,
 ): Promise<CallToolResult> {
@@ -483,6 +497,7 @@ async function runBudget(
     if (retry === null) limitQuotes(deps, "x402");
     const c: BudgetCall = {
         deps,
+        server,
         args,
         ctx,
         budget: new Budget(deps),
@@ -689,7 +704,7 @@ export const registerX402Tools: Register = (server, deps) => {
         },
         async (args, ctx) => {
             try {
-                return await runBudget(deps, args, ctx);
+                return await runBudget(deps, server, args, ctx);
             } catch (e) {
                 return failure(e, "x402");
             }

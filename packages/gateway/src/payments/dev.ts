@@ -27,6 +27,8 @@ import type {
 } from "./port.ts";
 
 export const devUnpaidTtlMs = 15 * 60_000;
+// Payments' unpaid_allowance_order_ttl, for allowance orders and starts that carry an allowance
+export const devAllowanceTtlMs = 5 * 60_000;
 
 const devAddress = (seed: string) => base58Encode(createHash("sha256").update(seed).digest());
 
@@ -280,10 +282,22 @@ export class DevX402Ledger {
         let a = this.accounts.get(key);
         const allowance = req.allowanceMicros ?? 0;
         if (a && a.state !== "open") {
-            return { status: "refused", orderId, reason: "sandbox_ended", refundPending: true };
+            return {
+                status: "refused",
+                orderId,
+                reason: "sandbox_ended",
+                refundPending: true,
+                kind: req.kind,
+            };
         }
         if ((a?.funded ?? 0) + allowance > this.terms.maxAllowancePerSandboxMicros) {
-            return { status: "refused", orderId, reason: "allowance_ceiling", refundPending: true };
+            return {
+                status: "refused",
+                orderId,
+                reason: "allowance_ceiling",
+                refundPending: true,
+                kind: req.kind,
+            };
         }
         if (!a) {
             a = {
@@ -632,8 +646,12 @@ export class DevPayments implements Payments {
         };
     }
 
+    private expiresAt(o: StoredOrder): number {
+        return o.createdAt + (carriesAllowance(o) ? devAllowanceTtlMs : devUnpaidTtlMs);
+    }
+
     private expired(o: StoredOrder): boolean {
-        return o.state === "unpaid" && this.now() >= o.createdAt + devUnpaidTtlMs;
+        return o.state === "unpaid" && this.now() >= this.expiresAt(o);
     }
 
     private awaiting(o: StoredOrder, withClaim: boolean): AwaitingPayment {
@@ -641,6 +659,10 @@ export class DevPayments implements Payments {
         return {
             status: "payment_required",
             orderId: o.orderId,
+            ...(withClaim && o.claim ? { claim: o.claim } : {}),
+            kind: o.kind,
+            allowanceMicros: o.allowanceMicros ?? 0,
+            expiresAt: new Date(this.expiresAt(o)).toISOString(),
             payUrl,
             paymentRequired: {
                 x402Version: 2,
@@ -658,12 +680,11 @@ export class DevPayments implements Payments {
                 ],
             },
             ...(o.minutes !== undefined ? { minutes: o.minutes } : {}),
-            ...(withClaim && o.claim ? { claim: o.claim } : {}),
         };
     }
 
     private refuse(o: StoredOrder, reason: RefusalReason): RefusedOrder {
-        return { status: "refused", orderId: o.orderId, reason };
+        return { status: "refused", orderId: o.orderId, reason, kind: o.kind };
     }
 
     // Follows Payments' handleOrderRequest, with the pay link standing in for the chain
@@ -780,7 +801,7 @@ export class DevPayments implements Payments {
             body: {
                 orderId,
                 state,
-                expiresAt: new Date(stored.createdAt + devUnpaidTtlMs).toISOString(),
+                expiresAt: new Date(this.expiresAt(stored)).toISOString(),
             },
         };
     }

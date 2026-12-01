@@ -628,7 +628,7 @@ describe("bugnet_start fails closed when the window is not what Payments holds",
             start(deps, { minutes: 60, confirmPriceUsd: "0.01986" }),
         );
         expect(step.isError).toBe(true);
-        expect(step.text).toMatch(/Payment required for order/);
+        expect(step.text).toMatch(/Reply to the user now, as text, with exactly this line:/);
         payments.dev.pay(step.structured.orderId);
         const r = await callTool(client, "bugnet_redeem", {
             orderId: step.structured.orderId,

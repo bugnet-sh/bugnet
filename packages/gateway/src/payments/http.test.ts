@@ -112,10 +112,21 @@ describe("HttpPayments.order", () => {
             status: "payment_required",
             orderId: "ord_1",
             claim: "C".repeat(43),
+            kind: "allowance",
+            allowanceMicros: 1_000_000,
+            // When the order stops being payable, which older Payments leaves out
+            expiresAt: "2026-11-05T12:05:00.000Z",
             payUrl: "https://pay.bugnet.sh/o/ord_1",
             paymentRequired: { x402Version: 2, accepts: [] },
         },
-        { status: "refused", orderId: "ord_1", reason: "settling", retryAfterSeconds: 3 },
+        // The stored order's kind, which older Payments leaves out
+        {
+            status: "refused",
+            orderId: "ord_1",
+            reason: "settling",
+            retryAfterSeconds: 3,
+            kind: "extend",
+        },
     ])("returns a 200 $status answer as it came", async (body) => {
         const { client } = await payments({ status: 200, body });
         expect(await client.order(req, sig())).toEqual(body);

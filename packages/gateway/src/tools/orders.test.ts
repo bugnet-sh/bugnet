@@ -49,17 +49,21 @@ const step = (over: Partial<AwaitingPayment> = {}): AwaitingPayment => ({
     paymentRequired: required,
     ...over,
 });
-const limit =
-    "The x402 maxTimeoutSeconds limits a wallet's signed payment, not the user's time to pay.";
-const next =
-    "Next: show the user this link to pay in their browser with a Solana wallet holding USDC: " +
-    `${payUrl}. Then, in the same turn and without waiting for the user, call bugnet_redeem ` +
-    "with orderId and claim";
-const waits =
-    "It waits for the payment and goes on once it lands; if it answers that the order is not " +
-    "paid yet, call it again, for up to 10 minutes.";
-const keepWaiting =
-    "Call bugnet_redeem again with the same arguments to keep waiting, for up to 10 minutes in all.";
+const reply = "Reply to the user now, as text, with exactly this line:";
+const payLine = `Pay $0.05 USDC here: ${payUrl}`;
+const call = "Then, in the same turn, call bugnet_redeem with orderId and claim";
+const callAgain = "Then, in the same turn, call bugnet_redeem again with orderId and claim";
+const waits = "It waits for the payment.";
+const waitsAll = "It waits for the payment, for up to 10 minutes in all.";
+const second = (tool: OrderTool) => `Calling ${tool} again opens a second order.`;
+const notPaid = "Order ord_2 is not paid yet, and a payment can take a few seconds to confirm.";
+const closed = "The pay prompt closed before order ord_2 was paid.";
+// The ask, the pay line alone and the redeem step, then the case's status when there is one
+const guideOf = (line3: string, status?: string) =>
+    [reply, payLine, line3, ...(status ? [status] : [])].join("\n");
+// Words the measured guide left out, and any word about thinking or what the user can see
+const dropped =
+    /maxTimeoutSeconds|Solana wallet|tool results|only if they have not seen|think|sees|can see/;
 
 describe("the order's kind on a payment step", () => {
     it("passes Payments' kind and allowance on, in their exact shape only", () => {
@@ -129,14 +133,10 @@ describe("claimInput and paidRetry", () => {
 describe("paymentRequiredResult", () => {
     it("names the pay link, the claim and the quote for a new start order", () => {
         const r = paymentRequiredResult(step({ claim }), { tool: "bugnet_start", quoteId: "q3.x" });
-        const guide = [
-            "Payment required for order ord_2.",
-            `${next} (orderId "ord_2", claim "${claim}", quoteId "q3.x").`,
-            waits,
-            "Calling bugnet_start again without this orderId opens a new order the user would " +
-                "pay again.",
-            limit,
-        ].join(" ");
+        const guide = guideOf(
+            `${call} (orderId "ord_2", claim "${claim}", quoteId "q3.x"). ${waits} ` +
+                second("bugnet_start"),
+        );
         expect(r).toEqual({
             isError: true,
             content: [
@@ -153,6 +153,7 @@ describe("paymentRequiredResult", () => {
             },
         });
         expect(JSON.stringify(r)).not.toMatch(/x402-capable|pays automatically/);
+        expect(guide).not.toMatch(dropped);
     });
 
     it("names the handle for an extend order", () => {
@@ -162,40 +163,87 @@ describe("paymentRequiredResult", () => {
         });
         expect(r.content?.[1]).toEqual({
             type: "text",
-            text: [
-                "Payment required for order ord_2.",
-                `${next} (orderId "ord_2", claim "${claim}" and this sandbox's handle).`,
-                waits,
-                "Calling bugnet_extend again without this orderId opens a new order the user " +
-                    "would pay again.",
-                limit,
-            ].join(" "),
+            text: guideOf(
+                `${call} (orderId "ord_2", claim "${claim}" and this sandbox's handle). ` +
+                    `${waits} ${second("bugnet_extend")}`,
+            ),
         });
         expect(r.structuredContent).not.toHaveProperty("quoteId");
     });
 
-    it("says a redeemed order is not paid yet, with the claim the call sent", () => {
+    it("gives a redeemed order still unpaid its pay line again, with the claim it sent", () => {
         const r = paymentRequiredResult(step(), {
             tool: "bugnet_redeem",
             sentOrderId: "ord_2",
             sentClaim: claim,
         });
-        expect(r.content?.[1]).toEqual({
-            type: "text",
-            text: [
-                "Order ord_2 is not paid yet, and a payment can take a few seconds to confirm.",
-                `Show the user its pay link only if they have not seen it: ${payUrl}.`,
-                limit,
-                keepWaiting,
-            ].join(" "),
+        const text = (r.content?.[1] as { text: string }).text;
+        expect(text).toBe(
+            guideOf(`${callAgain} (orderId "ord_2", claim "${claim}"). ${waitsAll}`, notPaid),
+        );
+        expect(text).not.toMatch(/Calling|second order/);
+        expect(JSON.stringify(r)).not.toMatch(dropped);
+        expect(r.structuredContent).toEqual(expect.objectContaining({ claim, message: text }));
+    });
+
+    it("says a paid tool's pay prompt closed unpaid, with that tool's second-order warning", () => {
+        const r = paymentRequiredResult(step(), {
+            tool: "bugnet_redeem",
+            sentOrderId: "ord_2",
+            sentClaim: claim,
+            quoteId: "q3.x",
+            prompt: "shown",
+            origin: "bugnet_start",
         });
-        expect(r.structuredContent).toEqual(expect.objectContaining({ claim }));
+        const guide = guideOf(
+            `${call} (orderId "ord_2", claim "${claim}", quoteId "q3.x"). ${waits} ` +
+                second("bugnet_start"),
+            closed,
+        );
+        expect(r.content).toEqual([
+            { type: "text", text: JSON.stringify(required) },
+            { type: "text", text: guide },
+        ]);
+        expect(JSON.stringify(r)).not.toMatch(/has its pay link from a prompt/);
+    });
+
+    it("says bugnet_redeem's own pay prompt closed unpaid", () => {
+        const r = paymentRequiredResult(step(), {
+            tool: "bugnet_redeem",
+            sentOrderId: "ord_2",
+            sentClaim: claim,
+            withHandle: true,
+            prompt: "shown",
+        });
+        expect((r.content?.[1] as { text: string }).text).toBe(
+            guideOf(
+                `${callAgain} (orderId "ord_2", claim "${claim}" and this sandbox's handle). ` +
+                    waitsAll,
+                closed,
+            ),
+        );
+    });
+
+    it("tells a paid retry still unpaid to show the pay line and redeem", () => {
+        const r = paymentRequiredResult(step(), {
+            tool: "bugnet_extend",
+            sentOrderId: "ord_2",
+            sentClaim: claim,
+            withHandle: true,
+        });
+        expect((r.content?.[1] as { text: string }).text).toBe(
+            guideOf(
+                `${call} (orderId "ord_2", claim "${claim}" and this sandbox's handle). ` +
+                    `${waits} ${second("bugnet_extend")}`,
+                notPaid,
+            ),
+        );
     });
 
     it("points at the first payment step when no claim is known", () => {
         const r = paymentRequiredResult(step(), { tool: "bugnet_start", sentOrderId: "ord_2" });
         expect((r.content?.[1] as { text: string }).text).toContain(
-            `${next} (orderId "ord_2" and the claim from its first payment step).`,
+            `\n${call} (orderId "ord_2" and the claim from its first payment step). ${waits}`,
         );
         expect(r.structuredContent).not.toHaveProperty("claim");
     });
@@ -203,12 +251,12 @@ describe("paymentRequiredResult", () => {
     it("names no quoteId it was not given", () => {
         const r = paymentRequiredResult(step({ claim }), { tool: "bugnet_start" });
         expect((r.content?.[1] as { text: string }).text).toContain(
-            `${next} (orderId "ord_2", claim "${claim}").`,
+            `\n${call} (orderId "ord_2", claim "${claim}"). ${waits}`,
         );
         expect(r.structuredContent).not.toHaveProperty("quoteId");
     });
 
-    it("warns bugnet_x402_budget against a second order too", () => {
+    it("warns bugnet_x402_budget against a second order too, with no amount to name", () => {
         const r = paymentRequiredResult(
             {
                 status: "payment_required",
@@ -219,8 +267,10 @@ describe("paymentRequiredResult", () => {
             },
             { tool: "bugnet_x402_budget", withHandle: true },
         );
-        expect((r.structuredContent as { message?: string } | undefined)?.message).toContain(
-            "Calling bugnet_x402_budget again without this orderId opens a new order the user would pay again.",
+        expect((r.structuredContent as { message?: string } | undefined)?.message).toBe(
+            `${reply}\nPay here: https://pay.bugnet.sh/o/ord_a\n${call} (orderId "ord_a", claim ` +
+                `"${"c".repeat(43)}" and this sandbox's handle). ${waits} ` +
+                second("bugnet_x402_budget"),
         );
     });
 });
@@ -304,6 +354,29 @@ describe("refusalError", () => {
             "invalid",
             "start: order ord_1 is for another package or sandbox",
         ]);
+    });
+
+    it("names the claim to call again with while a payment confirms, when it is known", () => {
+        const e = refusalError(refused("settling"), "redeem", "bugnet_redeem", {
+            retry: { claim, handle: true },
+        });
+        expect([e.kind, e.retryAfterMs, e.message, e.fields]).toEqual([
+            "unavailable",
+            3000,
+            "redeem: the payment for order ord_1 is still confirming. Call bugnet_redeem with " +
+                `the handle, orderId "ord_1" and claim "${claim}", and do not pay again`,
+            { orderId: "ord_1", claim, refusal: "settling" },
+        ]);
+    });
+
+    it("names the paid tool that made a spent order, so a new one is of the same kind", () => {
+        const e = refusalError(refused("order_expired"), "redeem", "bugnet_redeem", {
+            origin: "bugnet_x402_budget",
+        });
+        expect(e.message).toBe(
+            "payment refused: order_expired. Order ord_1 can no longer be paid. Start a new " +
+                "order with bugnet_x402_budget and no orderId, once the user agrees to its price",
+        );
     });
 
     it("gives a spent order's refusal a next step", () => {

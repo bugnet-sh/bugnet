@@ -233,6 +233,8 @@ export interface AwaitingPayment {
     allowanceMicros?: number;
     // Only for an order that holds a window, which a Payments without windows never echoes
     minutes?: number;
+    // When the order stops being payable, ISO UTC, which older Payments leaves out
+    expiresAt?: string;
 }
 
 // Start and extend, a start with allowanceMicros above 0 adds allowanceMicros, firstUse and x402
@@ -283,6 +285,8 @@ export interface RefusedOrder {
     // Only pin_refused
     serviceId?: string;
     pinReason?: string;
+    // The stored order's kind on a refusal that names the order, which older Payments leaves out
+    kind?: OrderKind;
 }
 
 export type OrderResult = AwaitingPayment | PaidOrder | PaidAllowanceOrder | RefusedOrder;

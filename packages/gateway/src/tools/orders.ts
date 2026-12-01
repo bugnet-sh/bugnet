@@ -10,6 +10,7 @@ import {
     type RefusedOrder,
 } from "../payments/port.ts";
 import { GatewayError } from "../router.ts";
+import { payLine } from "./payprompt.ts";
 
 export type OrderTool = "bugnet_start" | "bugnet_extend" | "bugnet_redeem" | "bugnet_x402_budget";
 
@@ -65,18 +66,10 @@ export interface PaymentStepContext {
     sentClaim?: string;
     quoteId?: string;
     withHandle?: boolean;
-    // The client showed the pay link as a prompt while the call waited
+    // The client showed the pay link as a prompt, which closed before the payment landed
     prompt?: "shown";
-}
-
-// After a pay prompt the user has the link, so the guide only says how to go on
-function promptGuide(r: AwaitingPayment, named: string): string {
-    return [
-        `Order ${r.orderId} is not paid yet, and a payment can take a few seconds to confirm.`,
-        `The user has its pay link from a prompt: ${r.payUrl}. Call bugnet_redeem with orderId ` +
-            `and claim${named} to keep waiting, for up to 10 minutes in all.`,
-        "The x402 maxTimeoutSeconds limits a wallet's signed payment, not the user's time to pay.",
-    ].join(" ");
+    // The paid tool whose call bugnet_redeem finishes, which opens a second order if called again
+    origin?: OrderTool;
 }
 
 // Claude Code shows the model only the text of an error result, other clients read the fields
@@ -90,36 +83,27 @@ export function paymentRequiredResult(r: AwaitingPayment, c: PaymentStepContext)
               ? ` (orderId "${id}", claim "${claim}" and this sandbox's handle)`
               : ` (orderId "${id}", claim "${claim}")`
         : ` (orderId "${id}" and the claim from its first payment step)`;
-    // A redeem that waited already follows a shown link, so it does not ask for the link again
-    const waited = c.tool === "bugnet_redeem" && c.sentOrderId === id;
-    const guide = c.prompt
-        ? promptGuide(r, named)
-        : [
-              c.sentOrderId === id
-                  ? `Order ${id} is not paid yet, and a payment can take a few seconds to confirm.`
-                  : `Payment required for order ${id}.`,
-              waited
-                  ? `Show the user its pay link only if they have not seen it: ${r.payUrl}.`
-                  : "Next: show the user this link to pay in their browser with a Solana wallet " +
-                    `holding USDC: ${r.payUrl}. Then, in the same turn and without waiting for the ` +
-                    `user, call bugnet_redeem with orderId and claim${named}.`,
-              waited
-                  ? ""
-                  : "It waits for the payment and goes on once it lands; if it answers that the " +
-                    "order is not paid yet, call it again, for up to 10 minutes.",
-              c.tool === "bugnet_redeem"
-                  ? ""
-                  : `Calling ${c.tool} again without this orderId opens a new order the user would ` +
-                    "pay again.",
-              // Live runs saw the model tell users they had 60 s to pay
-              "The x402 maxTimeoutSeconds limits a wallet's signed payment, not the user's time to pay.",
-              c.tool === "bugnet_redeem"
-                  ? "Call bugnet_redeem again with the same arguments to keep waiting, for up to " +
-                    "10 minutes in all."
-                  : "",
-          ]
-              .filter(Boolean)
-              .join(" ");
+    const maker = c.tool === "bugnet_redeem" ? c.origin : c.tool;
+    const redeem =
+        maker === undefined || maker === "bugnet_redeem"
+            ? `call bugnet_redeem again with orderId and claim${named}. It waits for the ` +
+              "payment, for up to 10 minutes in all."
+            : `call bugnet_redeem with orderId and claim${named}. It waits for the payment. ` +
+              `Calling ${maker} again opens a second order.`;
+    const status = c.prompt
+        ? `The pay prompt closed before order ${id} was paid.`
+        : c.sentOrderId === id
+          ? `Order ${id} is not paid yet, and a payment can take a few seconds to confirm.`
+          : "";
+    // A short order with the line alone got it written before the wait in every measured run
+    const guide = [
+        "Reply to the user now, as text, with exactly this line:",
+        payLine(r),
+        `Then, in the same turn, ${redeem}`,
+        status,
+    ]
+        .filter(Boolean)
+        .join("\n");
     return {
         isError: true,
         // The x402 MCP transport reads the requirement from the first text block
@@ -187,9 +171,16 @@ const unavailableRefusals: ReadonlySet<string> = new Set([
 ]);
 
 // The skill forbids a call without the orderId, so a spent order's refusal names the next step
-function spentStep(reason: string, id: string | undefined, tool: OrderTool): string | null {
+function spentStep(
+    reason: string,
+    id: string | undefined,
+    tool: OrderTool,
+    origin: OrderTool | undefined,
+): string | null {
     const order = id ? `Order ${id}` : "This order";
-    const paid = tool === "bugnet_redeem" ? "bugnet_start or bugnet_extend" : tool;
+    const maker = tool === "bugnet_redeem" ? origin : tool;
+    const paid =
+        maker === undefined || maker === "bugnet_redeem" ? "bugnet_start or bugnet_extend" : maker;
     const fresh =
         `Start a new order with ${paid} and no orderId, ` + "once the user agrees to its price";
     switch (reason) {
@@ -260,6 +251,10 @@ export function refusalError(
         sentClaim?: string;
         handleSent?: boolean;
         paymentSent?: boolean;
+        // The call that finishes the order, named in full when the claim is known
+        retry?: RetryWith;
+        // The paid tool that made the order, for a refusal that asks for a new one
+        origin?: OrderTool;
     } = {},
 ): GatewayError {
     const id = r.orderId ?? opts.sentOrderId;
@@ -285,14 +280,27 @@ export function refusalError(
                     `${what}: that claim does not belong to order ${id}, copy the claim from its ` +
                         "payment step exactly",
                 );
-            case "settling":
+            case "settling": {
+                const confirming = `${what}: the payment for order ${id} is still confirming.`;
+                const ms = 1000 * (r.retryAfterSeconds ?? 3);
+                // A caller that never saw the claim, as after a pay prompt, gets it here
+                if (opts.retry?.claim) {
+                    const call = retryCall(tool, id, opts.retry);
+                    return new GatewayError(
+                        "unavailable",
+                        `${confirming} Call ${call}, and do not pay again`,
+                        ms,
+                        null,
+                        { ...fields, claim: opts.retry.claim },
+                    );
+                }
                 return error(
                     "unavailable",
-                    `${what}: the payment for order ${id} is still confirming. Call again with ` +
-                        `the same orderId and ${opts.paymentSent ? "its " : ""}claim, and do not ` +
-                        "pay again",
-                    1000 * (r.retryAfterSeconds ?? 3),
+                    `${confirming} Call again with the same orderId and ` +
+                        `${opts.paymentSent ? "its " : ""}claim, and do not pay again`,
+                    ms,
                 );
+            }
             case "terms_mismatch":
                 if (opts.handleSent) {
                     return error(
@@ -319,7 +327,7 @@ export function refusalError(
     if (unavailableRefusals.has(r.reason)) {
         return error("unavailable", `${text}, retry in a few seconds`);
     }
-    const step = spentStep(r.reason, id, tool);
+    const step = spentStep(r.reason, id, tool, opts.origin);
     if (step !== null) return error("denied", `${text}. ${step}`);
     return r.retryAfterSeconds !== undefined
         ? new GatewayError("rate_limited", text, 1000 * r.retryAfterSeconds, null, fields)
