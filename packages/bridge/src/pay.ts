@@ -130,6 +130,19 @@ export function isAllowanceOrder(
     return typeof payTo === "string" && pins.allowancePayTo.includes(payTo);
 }
 
+// Which part of the link is not the order's own page on the pay origin, or null when none is
+export function payLinkRefusal(
+    step: Pick<PaymentStep, "orderId" | "payUrl">,
+    origin: string,
+): "origin" | "path" | null {
+    const url = new URL(step.payUrl);
+    if (url.origin !== origin || url.username !== "" || url.password !== "") return "origin";
+    if (url.pathname !== `/o/${step.orderId}` || url.search !== "" || url.hash !== "") {
+        return "path";
+    }
+    return null;
+}
+
 // Returns the first check that fails, in the order origin, path, memo, pay_to, price. An
 // allowance pays Bugnet's allowance wallet, so pay_to never pins it; allowance_pay_to does when set
 export function payRefusal(
@@ -140,11 +153,8 @@ export function payRefusal(
     pins: PayPins = { payTo: [], allowancePayTo: [] },
     allowance = false,
 ): string | null {
-    const url = new URL(step.payUrl);
-    if (url.origin !== origin || url.username !== "" || url.password !== "") return "origin";
-    if (url.pathname !== `/o/${step.orderId}` || url.search !== "" || url.hash !== "") {
-        return "path";
-    }
+    const link = payLinkRefusal(step, origin);
+    if (link !== null) return link;
     const offer = required.accepts[0] as
         { extra?: { memo?: unknown }; payTo?: unknown } | undefined;
     if (offer?.extra?.memo !== step.orderId) return "memo";

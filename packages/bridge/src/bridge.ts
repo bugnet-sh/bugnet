@@ -56,6 +56,7 @@ import {
     isPaidTool,
     maxPaymentMicros,
     paymentStep,
+    payLinkRefusal,
     payRefusal,
     priceMicros,
     type OrderPayer,
@@ -290,16 +291,8 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
         deps.payLinkDialog === true && canElicitUrl(clientCapabilities(ctx));
     // Once per order, and only a link on the pay origin at the order's own path
     const openPage = (pay: BridgePay, step: PaymentStep): void => {
-        if (!deps.openPayPage) return;
-        const url = new URL(step.payUrl);
-        const own =
-            url.origin === pay.origin &&
-            url.pathname === `/o/${step.orderId}` &&
-            url.search === "" &&
-            url.hash === "" &&
-            url.username === "" &&
-            url.password === "";
-        if (own && pay.orders.firstOpen(step.orderId)) deps.openPayPage(url.href);
+        if (!deps.openPayPage || payLinkRefusal(step, pay.origin) !== null) return;
+        if (pay.orders.firstOpen(step.orderId)) deps.openPayPage(new URL(step.payUrl).href);
     };
     // On a 2025 connection a client that takes URL prompts closes one when told the order is paid
     const urlPrompts = (ctx: ServerContext): boolean => {

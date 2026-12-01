@@ -13,6 +13,7 @@ import {
     payArgs,
     payEnv,
     paymentStep,
+    payLinkRefusal,
     payRefusal,
     paidTools,
     payTimeoutMs,
@@ -178,6 +179,26 @@ describe("pay helpers", () => {
                 -1,
             ),
         ).toBe("$5.053");
+    });
+
+    it("knows an order's own pay link, the one check payRefusal and the browser share", () => {
+        const origin = "https://pay.bugnet.sh";
+        const own = { orderId, payUrl: `${origin}/o/${orderId}` };
+        expect(payLinkRefusal(own, origin)).toBeNull();
+        for (const [payUrl, part] of [
+            [`https://pay.evil.example/o/${orderId}`, "origin"],
+            [`http://pay.bugnet.sh/o/${orderId}`, "origin"],
+            [`https://pay.bugnet.sh:8443/o/${orderId}`, "origin"],
+            [`https://me:pw@pay.bugnet.sh/o/${orderId}`, "origin"],
+            [`https://pay.bugnet.sh@pay.evil.example/o/${orderId}`, "origin"],
+            [`${origin}/o/ord_other`, "path"],
+            [`${origin}/o/${orderId}/`, "path"],
+            [`${origin}/x/${orderId}`, "path"],
+            [`${origin}/o/${orderId}?next=https://evil.example`, "path"],
+            [`${origin}/o/${orderId}#x`, "path"],
+        ] as const) {
+            expect(payLinkRefusal({ orderId, payUrl }, origin), payUrl).toBe(part);
+        }
     });
 
     it("refuses a link off the origin, off the order's path, naming another memo or above the price", () => {
