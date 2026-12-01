@@ -89,8 +89,8 @@ export function windowRefusedAtStart(e: unknown, order: PaidOrder): GatewayError
             ? `The longest window now is ${max} min, so call bugnet_start with minutes ${max} or ` +
               "less once the user agrees to its price"
             : max === 0
-              ? `No server can take a window${pkg !== null ? ` of ${pkg}` : ""} now, so try ` +
-                "again in a minute"
+              ? `No server can take a window${pkg !== null ? ` of ${pkg}` : ""} now, so call ` +
+                "bugnet_start again without orderId in a minute, once the user agrees to its price"
               : "No server can take a longer window now, so call bugnet_start without minutes " +
                 "once the user agrees to its price, then bugnet_extend if the work runs over";
     return new GatewayError(

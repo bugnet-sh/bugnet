@@ -818,7 +818,8 @@ describe("bugnet_start and the router's window answers", () => {
         expect(r.text).toBe(
             "start: the 60-minute window of order toolu_no_window could not start, so its " +
                 "payment is refunded automatically. Do not pay it again. No server can take a " +
-                "window of small-10m now, so try again in a minute.",
+                "window of small-10m now, so call bugnet_start again without orderId in a " +
+                "minute, once the user agrees to its price.",
         );
         expect(r.text).not.toMatch(/0 min/);
         expect(r.structured).toEqual({
@@ -854,7 +855,8 @@ describe("bugnet_start and the router's window answers", () => {
         expect(r.text).toBe(
             `start: the 60-minute window of order ${id} could not start, so its payment is ` +
                 "refunded automatically. Do not pay it again. No server can take a window now, " +
-                "so try again in a minute.",
+                "so call bugnet_start again without orderId in a minute, once the user agrees " +
+                "to its price.",
         );
         expect(r.structured).toEqual({
             message: r.text,
