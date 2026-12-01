@@ -214,6 +214,13 @@ function spentStep(reason: string, id: string | undefined, tool: OrderTool): str
                 `${order} is closed: its payment was refunded or is being checked by hand. Do ` +
                 "not pay it again, and tell the user before starting a new order"
             );
+        case "minutes_not_enabled":
+            return (
+                `${order} buys more minutes in one payment than this server sells now. If it ` +
+                "was paid, it is refunded automatically, so do not pay it again. Call " +
+                "bugnet_start without minutes or orderId once the user agrees to its price, then " +
+                "bugnet_extend if the work runs over"
+            );
         default:
             return null;
     }

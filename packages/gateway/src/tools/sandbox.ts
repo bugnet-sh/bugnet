@@ -201,8 +201,13 @@ function sshLine(alias: string | undefined): string {
     );
 }
 
+const minutesWords =
+    "Paid minutes for this start, your estimate of the whole task, rounded up to the package's " +
+    "minutes. One payment buys them all, and confirmPriceUsd is then the window's price. " +
+    "Stopping early refunds nothing, so pass your best estimate, not a padded one";
+
 // With [x402] off the field is still taken, and refused, but the model reads nothing about it
-function startInput(x402: boolean) {
+function startInput(x402: boolean, windows: boolean) {
     const field = z
         .object({
             allowanceUsd: x402
@@ -223,8 +228,15 @@ function startInput(x402: boolean) {
                 .string()
                 .max(20)
                 .describe(
-                    "The package price you told the user as quoted, shown in the approval prompt",
+                    windows
+                        ? "The package price you told the user as quoted, or the window's price " +
+                              "with minutes, shown in the approval prompt"
+                        : "The package price you told the user as quoted, shown in the approval prompt",
                 ),
+            // With windows off a longer ask is refused, so the model reads nothing about it
+            minutes: windows
+                ? z.number().int().min(1).max(1440).optional().describe(minutesWords)
+                : z.number().int().min(1).max(1440).optional(),
             orderId: z
                 .string()
                 .max(200)
@@ -302,19 +314,45 @@ function refusal(packageId: string, o: PackageOption, open?: string[]): GatewayE
     return new GatewayError("invalid", `package ${packageId} is ${why}${others}`);
 }
 
+// A window no server can take names the longest one, or the package is busy when none is free
+function windowRefusal(packageId: string, minutes: number, o: PackageOption): GatewayError {
+    if (o.unavailableReason !== "exceeds_lifetime") return refusal(packageId, o);
+    const max = o.maxWindowMinutes;
+    if (max === 0) {
+        return new GatewayError(
+            "invalid",
+            `package ${packageId} is ${unavailableWords("no_candidate")}`,
+        );
+    }
+    return new GatewayError(
+        "invalid",
+        `start: no server can take ${minutes} min of ${packageId} now. The longest window is ` +
+            `${max} min, so pass minutes ${max} or less. Nothing was charged`,
+        null,
+        null,
+        { maxWindowMinutes: max },
+    );
+}
+
 // Routers before PricePackage answer Unimplemented, and Estimate still prices the package for them
 async function priceForStart(
     deps: Deps,
     packageId: string,
     claims: QuoteClaims,
     timeoutMs: () => number,
+    minutes = 0,
 ): Promise<PackageOption> {
     const requirements = claims.requirements;
     let option: PackageOption | undefined;
     try {
         // The estimate holds the price the user confirmed for as long as the quote lives
         const res = await deps.router.pricePackage(
-            { packageId, requirements, estimateId: claims.estimateId ?? "" },
+            {
+                packageId,
+                requirements,
+                estimateId: claims.estimateId ?? "",
+                ...(minutes > 0 ? { minutes } : {}),
+            },
             { timeoutMs: timeoutMs() },
         );
         option = res.option;
@@ -348,8 +386,42 @@ async function priceForStart(
             `package ${packageId} is not on offer, bugnet_quote lists the packages`,
         );
     }
-    if (!option.available) throw refusal(packageId, option);
+    if (!option.available) {
+        throw minutes > 0 ? windowRefusal(packageId, minutes, option) : refusal(packageId, option);
+    }
     return option;
+}
+
+function windowNotOpen(minutes: number, own: number): GatewayError {
+    return new GatewayError(
+        "invalid",
+        `start: one payment for ${minutes} min is not available yet, so nothing was charged. Call ` +
+            `bugnet_start without minutes for ${own} min, then bugnet_extend if the work runs over`,
+    );
+}
+
+// The start's paid minutes, the package's own unless a longer window is asked for and sold
+async function priceWindow(
+    deps: Deps,
+    own: QuotedPackage,
+    minutes: number | undefined,
+    claims: QuoteClaims,
+    timeoutMs: () => number,
+): Promise<QuotedPackage> {
+    if (minutes === undefined || minutes <= own.minutes) return own;
+    if (!deps.config.payments.windows) {
+        throw new GatewayError(
+            "invalid",
+            `start: this server sells ${own.minutes} min per payment now, so nothing was ` +
+                "charged. Call bugnet_start without minutes, then bugnet_extend if the work runs over",
+        );
+    }
+    if (own.minutes <= 0) throw windowNotOpen(minutes, own.minutes);
+    const paid = Math.ceil(minutes / own.minutes) * own.minutes;
+    const o = await priceForStart(deps, own.id, claims, timeoutMs, paid);
+    // A router from before windows ignores minutes and prices the package's own
+    if (o.minutes !== paid) throw windowNotOpen(paid, own.minutes);
+    return { ...own, minutes: paid, priceMicros: Number(o.priceMicros) };
 }
 
 // Spec 5.4 step 1, all before the package is priced, so a refusal here charged nothing
@@ -374,6 +446,8 @@ async function startTerms(
 // What a first call with x402 checked and probed before Payments charges anything
 interface StartPlan {
     pkg: QuotedPackage;
+    // The package as the price text names it, with the window's minutes when one is bought
+    label: string;
     terms: X402Terms;
     allowance: number;
     total: number;
@@ -389,6 +463,7 @@ async function planStart(
     x: StartX402Args,
     confirmPriceUsd: string,
     pkg: QuotedPackage,
+    label: string,
     terms: X402Terms,
     budget: Budget,
     lost: GatewayError | null,
@@ -397,10 +472,7 @@ async function planStart(
     const allowance = toMicros(x.allowanceUsd) as number;
     const total = pkg.priceMicros + terms.sessionFeeMicros + allowance;
     if (toMicros(confirmPriceUsd) !== total) {
-        throw new GatewayError(
-            "invalid",
-            startTotalText(pkg.id, pkg.priceMicros, allowance, terms),
-        );
+        throw new GatewayError("invalid", startTotalText(label, pkg.priceMicros, allowance, terms));
     }
     const planned = planLines(deps, {
         what: "start",
@@ -445,7 +517,7 @@ async function planStart(
             },
         ),
     ]);
-    return { pkg, terms, allowance, total, planned, pins, spend, limit };
+    return { pkg, label, terms, allowance, total, planned, pins, spend, limit };
 }
 
 // A first call's refusal, worded with the total and services this call asked for
@@ -459,7 +531,7 @@ function startRefusal(
     if (r.reason === "fee_mismatch") {
         return new GatewayError(
             "invalid",
-            startTotalText(pkg.id, pkg.priceMicros, plan.allowance, terms),
+            startTotalText(plan.label, pkg.priceMicros, plan.allowance, terms),
         );
     }
     if (r.reason === "router_unavailable" && payment !== undefined) {
@@ -713,7 +785,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                       "one-time $0.003 fee, and services listed there are enabled as soon as " +
                       "the sandbox is ready."
                     : ""),
-            inputSchema: startInput(deps.config.x402.enabled),
+            inputSchema: startInput(deps.config.x402.enabled, deps.config.payments.windows),
             annotations: {
                 readOnlyHint: false,
                 destructiveHint: true,
@@ -746,6 +818,8 @@ export const registerSandboxTools: Register = (server, deps) => {
                 const reserve = args.x402 ? x402PlaceReserveMs : placeReserveMs;
                 let request: OrderRequest;
                 let plan: StartPlan | null = null;
+                // The window this call orders, with the package's own minutes it rounds from
+                let windowed: { minutes: number; own: number } | null = null;
                 if (retried) {
                     // The order holds its own terms, so the price is not asked again
                     request = {
@@ -763,17 +837,21 @@ export const registerSandboxTools: Register = (server, deps) => {
                               )
                             : null;
                     const terms = args.x402 ? await startTerms(deps, claims, budget, lost) : null;
-                    const pkg = quoted(
-                        await priceForStart(deps, args.packageId, claims, () =>
-                            budget.ms(15_000, reserve),
-                        ),
+                    const timeoutMs = () => budget.ms(15_000, reserve);
+                    const own = quoted(
+                        await priceForStart(deps, args.packageId, claims, timeoutMs),
                     );
+                    const pkg = await priceWindow(deps, own, args.minutes, claims, timeoutMs);
+                    if (pkg !== own) windowed = { minutes: pkg.minutes, own: own.minutes };
+                    const label = (id: string) =>
+                        windowed ? `${id} for ${windowed.minutes} min` : id;
                     if (args.x402 && terms) {
                         plan = await planStart(
                             deps,
                             args.x402,
                             args.confirmPriceUsd,
                             pkg,
+                            label(pkg.id),
                             terms,
                             budget,
                             lost,
@@ -786,8 +864,8 @@ export const registerSandboxTools: Register = (server, deps) => {
                         ) {
                             throw new GatewayError(
                                 "invalid",
-                                `${args.packageId} costs ${usd(pkg.priceMicros)}, tell the user ` +
-                                    "that price and pass it as confirmPriceUsd",
+                                `${label(args.packageId)} costs ${usd(pkg.priceMicros)}, tell ` +
+                                    "the user that price and pass it as confirmPriceUsd",
                             );
                         }
                     }
@@ -807,6 +885,7 @@ export const registerSandboxTools: Register = (server, deps) => {
                         packageId: pkg.id,
                         amountMicros: plan ? plan.total : pkg.priceMicros,
                         description: named.join(", "),
+                        ...(windowed ? { minutes: windowed.minutes } : {}),
                         ...(plan
                             ? {
                                   allowanceMicros: plan.allowance,
@@ -863,6 +942,14 @@ export const registerSandboxTools: Register = (server, deps) => {
                     });
                 }
                 if (order.status === "refused") {
+                    // Refused before any order exists, so no money moved
+                    const fresh =
+                        args.orderId === undefined &&
+                        order.orderId === undefined &&
+                        payment === undefined;
+                    if (order.reason === "minutes_not_enabled" && windowed && fresh) {
+                        throw windowNotOpen(windowed.minutes, windowed.own);
+                    }
                     if (plan) throw startRefusal(order, plan, args, payment);
                     const paid = retried ? paidOrderRefusal(order, "start", retried.orderId) : null;
                     if (paid) throw paid;
