@@ -1,6 +1,6 @@
 import { Code, ConnectError, type Interceptor } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     ExtendPlacementResponseSchema,
     GetPlacementResponseSchema,
@@ -23,6 +23,7 @@ import { stall, startRouterServer, type TestRouterServer } from "./testing/route
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
+    vi.useRealTimers();
     for (const c of cleanups.splice(0).reverse()) await c();
 });
 
@@ -87,27 +88,40 @@ describe("router client deadline", () => {
     it("ends every tool call within limits.tool_budget, whatever the router does", async () => {
         const cancelled: string[] = [];
         const tools: AbortSignal[] = [];
+        let reached = () => {};
+        const inFlight = new Promise<void>((resolve) => {
+            reached = resolve;
+        });
         const seeTool: Interceptor = (next) => (req) => {
             const tool = toolCallSignal();
             if (tool) tools.push(tool);
             return next(req);
         };
         const { router } = await serverAt(
-            { getPlacement: stall(cancelled, "getPlacement") },
+            { getPlacement: stall(cancelled, "getPlacement", reached) },
             "30s",
             [seeTool],
         );
         const config = testConfig('[limits]\ntool_budget = "300ms"\nmax_wait_seconds = 1');
         const client = await connectTools(testDeps({ router, config }));
-        const r = await within(callTool(client, "bugnet_status", { handle: testHandle }), 3000);
-        expect(r.isError).toBe(true);
-        expect(r.text).toMatch(/timed out/);
-        // The tool call's own limit ended the router call, long before the router's 30 s deadline
+        // Only the timers fake, so the tool time limit runs on the test's clock and I/O stays real
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const call = callTool(client, "bugnet_status", { handle: testHandle });
+        await inFlight;
         expect(tools).toHaveLength(1);
+        vi.advanceTimersByTime(299);
+        expect(tools[0]!.aborted).toBe(false);
+        vi.advanceTimersByTime(1);
+        // The tool call's own limit ended the router call at 300 ms, not the router's 30 s deadline
+        expect(tools[0]!.aborted).toBe(true);
         expect(tools[0]!.reason).toMatchObject({
             code: Code.DeadlineExceeded,
             rawMessage: "tool time limit",
         });
+        vi.useRealTimers();
+        const r = await within(call, 3000);
+        expect(r.isError).toBe(true);
+        expect(r.text).toMatch(/timed out/);
     });
 
     it("lets a call set a longer deadline of its own", async () => {
