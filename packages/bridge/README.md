@@ -370,6 +370,9 @@ of these hold:
 - at least 90 seconds are left, and no extension of that sandbox is being paid, is paid but not
   yet applied, or may have been paid.
 
+The look runs in the bridge on your computer, so it needs that computer awake. A laptop that
+sleeps with its lid closed misses it, and the sandbox ends at its deadline.
+
 Then it looks again 4 minutes before the new deadline. Only one extension of a sandbox is paid at
 a time: the agent's own `bugnet_extend` waits for a look under way, and a look waits for the
 agent's. While it waits, the agent's call shows the progress line
