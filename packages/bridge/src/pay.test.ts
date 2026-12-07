@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/client";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { paymentRequiredResult } from "@bugnet/gateway/testing";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { paymentRequired } from "./payment.ts";
 import {
     PayCli,
@@ -284,6 +285,9 @@ describe("PayCli", () => {
         dir = await mkdtemp(join(tmpdir(), "bugnet-pay-"));
     });
     afterAll(() => rm(dir, { recursive: true, force: true }));
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
 
     const step = paymentStep("bugnet_start", stepResult())!;
 
@@ -316,15 +320,20 @@ describe("PayCli", () => {
             },
             timeoutMs === undefined ? undefined : { timeoutMs },
         );
-        const starts = await readFile(`${record}.starts`, "utf8").then(
-            (t) => t.split("\n").filter(Boolean).length,
-            () => 0,
-        );
+        const count = (name: string) =>
+            readFile(`${record}.${name}`, "utf8").then(
+                (t) => t.split("\n").filter(Boolean).length,
+                () => 0,
+            );
+        const starts = await count("starts");
+        // Tool lists pay answered, which a slow start-up step delays past the time left
+        const lists = await count("lists");
         return {
             outcome,
             lines,
             notes,
             starts,
+            lists,
             record: await readFile(record, "utf8").then(JSON.parse, () => null),
         };
     };
@@ -456,15 +465,27 @@ describe("PayCli", () => {
     });
 
     it.each([
-        ["connecting", "BUGNET_FAKE_PAY_BOOT_DELAY_MS"],
-        ["listing its tools", "BUGNET_FAKE_PAY_LIST_DELAY_MS"],
+        ["connecting", "BUGNET_FAKE_PAY_BOOT_DELAY_MS", 0],
+        ["listing its tools", "BUGNET_FAKE_PAY_LIST_DELAY_MS", 1],
     ])(
         "bounds pay's start-up by the time left while %s",
-        async (_n, slow) => {
-            const begun = Date.now();
+        async (_n, slow, listCalls) => {
+            const connect = vi.spyOn(Client.prototype, "connect");
+            const listTools = vi.spyOn(Client.prototype, "listTools");
             const r = await run({ [slow]: "6000" }, {}, 1_000);
             expect(r.outcome).toEqual({ kind: "unavailable", reason: "start" });
-            expect(Date.now() - begun).toBeLessThan(4_000);
+            // Waiting out the 6 s step would have let pay answer its tool list
+            expect(r.lists).toBe(0);
+            // Each start-up step may wait at most the 1 s left, not pay's own 15 s start bound
+            expect(connect).toHaveBeenCalledOnce();
+            expect(listTools).toHaveBeenCalledTimes(listCalls);
+            const asked = [...connect.mock.calls, ...listTools.mock.calls].map(
+                (c) => c[1]?.timeout,
+            );
+            for (const t of asked) {
+                expect(t).toBeGreaterThan(0);
+                expect(t).toBeLessThanOrEqual(1_000);
+            }
         },
         30_000,
     );

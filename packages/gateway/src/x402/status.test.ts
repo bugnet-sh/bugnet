@@ -1,5 +1,5 @@
 import { Code } from "@connectrpc/connect";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     JobState,
     PlacementState,
@@ -28,6 +28,7 @@ import {
     x402Refusal,
     type RouterImpl,
 } from "../testing/harness.ts";
+import { armedTimeouts, endedAfter } from "../testing/timeouts.ts";
 import { Budget, hashKey, handleHash } from "../tools/common.ts";
 import { totalsUnavailable } from "./render.ts";
 import {
@@ -44,7 +45,7 @@ interface Setup {
     refusals?: X402Refusal[];
     // Throws from ListX402
     listError?: unknown;
-    account?: () => Promise<X402AccountAnswer>;
+    account?: (signal: AbortSignal) => Promise<X402AccountAnswer>;
     termsError?: boolean;
     enable?: (req: EnableX402Request) => X402ServiceInfo[];
     exec?: (req: ExecRequest) => { state: JobState; stdout: string };
@@ -76,10 +77,10 @@ function setup(o: Setup = {}) {
     };
     const payments = testPayments(undefined, {
         x402: {
-            account: () => {
+            account: (_h, signal) => {
                 counts.account++;
                 return o.account
-                    ? o.account()
+                    ? o.account(signal)
                     : Promise.resolve({ x402: testAccount(), feeDue: false });
             },
             ...(o.termsError ? { terms: () => Promise.reject(new Error("down")) } : {}),
@@ -95,6 +96,10 @@ function setup(o: Setup = {}) {
     });
     return { deps, clock, counts, seen, lines: rec.lines };
 }
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
 
 const running = (deps: ReturnType<typeof setup>["deps"]) => ({
     handle: testHandle,
@@ -189,12 +194,19 @@ describe("x402StatusPart", () => {
     });
 
     it("never waits past the budget for a Payments answer that does not come", async () => {
-        const s = setup({ account: () => new Promise<never>(() => {}) });
+        const armed = armedTimeouts();
+        let given: AbortSignal | undefined;
+        const s = setup({
+            account: (signal) => {
+                given = signal;
+                return new Promise<never>(() => {});
+            },
+        });
         const input = running(s.deps);
         s.clock.now += 38_500;
-        const t = performance.now();
         expect((await x402StatusPart(s.deps, input)).lines).toEqual([totalsUnavailable]);
-        expect(performance.now() - t).toBeLessThan(2_500);
+        // The wait ended on the 1.5 s the budget had left, not on the 3 s cap of a full budget
+        expect(endedAfter(armed, given?.reason)).toBe(1_500);
     });
 
     for (const listed of [[], [testServiceInfo(X402ServiceState.DISABLED)]]) {

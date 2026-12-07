@@ -215,31 +215,40 @@ describe("bugnet_start with payment windows", () => {
         );
     });
 
+    // The package's own 10-minute window needs no second price and no minutes on the order
     it.each([
         [1, 10],
         [10, 10],
+    ])("rounds %i minutes up to a %i-minute start", async (minutes) => {
+        const { client, deps, payments, seen } = await setup();
+        const r = await callTool(
+            client,
+            "bugnet_start",
+            start(deps, { minutes, confirmPriceUsd: "0.05" }),
+        );
+        expect(r.isError).toBe(false);
+        const order = payments.orders[0] as OrderRequest;
+        expect(seen.prices.map((p) => p.minutes)).toEqual([0]);
+        expect(order).not.toHaveProperty("minutes");
+        expect(order.description).toBe("Bugnet sandbox 2 vCPU / 2 GiB, 10 min");
+    });
+
+    it.each([
         [11, 20],
         [60, 60],
         [61, 70],
     ])("rounds %i minutes up to a %i-minute start", async (minutes, w) => {
         const { client, deps, payments, seen } = await setup();
-        const price = w === 10 ? "0.05" : String((w * 331) / 1e6);
         const r = await callTool(
             client,
             "bugnet_start",
-            start(deps, { minutes, confirmPriceUsd: price }),
+            start(deps, { minutes, confirmPriceUsd: String((w * 331) / 1e6) }),
         );
         expect(r.isError).toBe(false);
         const order = payments.orders[0] as OrderRequest;
-        if (w === 10) {
-            expect(seen.prices.map((p) => p.minutes)).toEqual([0]);
-            expect(order).not.toHaveProperty("minutes");
-            expect(order.description).toBe("Bugnet sandbox 2 vCPU / 2 GiB, 10 min");
-        } else {
-            expect(seen.prices.map((p) => p.minutes)).toEqual([0, w]);
-            expect(order.minutes).toBe(w);
-            expect(order.description).toBe(`Bugnet sandbox 2 vCPU / 2 GiB, ${w} min`);
-        }
+        expect(seen.prices.map((p) => p.minutes)).toEqual([0, w]);
+        expect(order.minutes).toBe(w);
+        expect(order.description).toBe(`Bugnet sandbox 2 vCPU / 2 GiB, ${w} min`);
     });
 
     it("rounds to a package's own minutes, not to ten", async () => {

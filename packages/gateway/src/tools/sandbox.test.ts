@@ -51,6 +51,7 @@ import {
     type SellerPrice,
     type TestPayments,
 } from "../testing/harness.ts";
+import { armedTimeouts, endedAfter } from "../testing/timeouts.ts";
 import { lineCut, payToShort } from "../x402/lines.ts";
 import type { Deps } from "./common.ts";
 
@@ -1049,15 +1050,18 @@ describe("bugnet_start with x402", () => {
     });
 
     it("probes every service and runs CheckX402 at once under one 3 s cap", async () => {
+        const armed = armedTimeouts();
         const starts: number[] = [];
         const ends: number[] = [];
-        const stall = (signal: AbortSignal) =>
+        const reasons = new Map<string, unknown>();
+        const stall = (step: string, signal: AbortSignal) =>
             new Promise<never>((_resolve, reject) => {
                 starts.push(Date.now());
                 signal.addEventListener(
                     "abort",
                     () => {
                         ends.push(Date.now());
+                        reasons.set(step, signal.reason);
                         reject(signal.reason as Error);
                     },
                     { once: true },
@@ -1065,9 +1069,9 @@ describe("bugnet_start with x402", () => {
             });
         const { client, deps, payments } = await x402Setup({
             toml: 'probe_timeout = "9s"',
-            impl: { checkX402: (_req, ctx) => stall(ctx.signal) },
+            impl: { checkX402: (_req, ctx) => stall("check", ctx.signal) },
         });
-        deps.x402Fetch = (_url, opts) => stall(opts.signal);
+        deps.x402Fetch = (_url, opts) => stall("probe", opts.signal);
         const began = Date.now();
         const r = await callTool(client, "bugnet_start", x402Args(withSecrets(deps)));
         const took = Date.now() - began;
@@ -1077,7 +1081,9 @@ describe("bugnet_start with x402", () => {
         expect(ends.length).toBeGreaterThan(0);
         expect(Math.max(...starts)).toBeLessThanOrEqual(Math.min(...ends));
         expect(took).toBeGreaterThanOrEqual(2_500);
-        expect(took).toBeLessThanOrEqual(4_500);
+        // Both ended on one shared timeout, and that timeout is the 3 s cap
+        expect(reasons.get("check")).toBe(reasons.get("probe"));
+        expect(endedAfter(armed, reasons.get("probe"))).toBe(3_000);
     });
 
     it("refuses services with the S 5.3 texts under start:", async () => {
@@ -1377,7 +1383,12 @@ describe("bugnet_start with x402", () => {
     });
 
     it("says the services are being applied when the terms cannot be read after EnableX402", async () => {
-        for (const enableFails of [false, true]) {
+        // Only a failed or skipped EnableX402 leaves the services to bugnet_status
+        const cases = [
+            { enableFails: false, enables: 1, said: appliedLine, unsaid: freeRetryLine },
+            { enableFails: true, enables: 0, said: freeRetryLine, unsaid: appliedLine },
+        ];
+        for (const { enableFails, enables, said, unsaid } of cases) {
             let termsDown = false;
             const payments = testPayments(undefined, {
                 requirePayment: true,
@@ -1410,15 +1421,9 @@ describe("bugnet_start with x402", () => {
                 x402Args(id, { orderId, claim: paidClaim }),
             );
             expect(r.isError).toBe(false);
-            expect(seen.enables).toHaveLength(enableFails ? 0 : 1);
-            // Only a failed or skipped EnableX402 leaves the services to bugnet_status
-            if (enableFails) {
-                expect(r.text).toContain(freeRetryLine);
-                expect(r.text).not.toContain(appliedLine);
-            } else {
-                expect(r.text).toContain(appliedLine);
-                expect(r.text).not.toContain(freeRetryLine);
-            }
+            expect(seen.enables).toHaveLength(enables);
+            expect(r.text).toContain(said);
+            expect(r.text).not.toContain(unsaid);
             expect(r.text).not.toContain("x402 for this sandbox:");
             expect(r.structured).not.toHaveProperty("x402");
         }
@@ -1818,8 +1823,32 @@ describe("bugnet_start with x402", () => {
     });
 
     // A carried payment may be a resend of one Payments already settled
+    async function carried(o: () => Parameters<typeof x402Setup>[0], secrets: boolean) {
+        const call = async (meta: Record<string, unknown>) => {
+            const s = await x402Setup(o());
+            const quote = secrets ? withSecrets(s.deps) : signed(s.deps);
+            const r = await callTool(s.client, "bugnet_start", x402Args(quote), { meta });
+            return { r, s };
+        };
+        const plain = await call({});
+        expect(plain.r.text).toMatch(/othing was charged/);
+        expect(plain.s.payments.orders).toEqual([]);
+        const bare = await call({ "x402/payment": { x402Version: 2 } });
+        expect(bare.r.text).toBe(startUnconfirmed);
+        expect(bare.r.structured).toEqual({});
+        expect(bare.s.payments.orders).toEqual([]);
+        return call({ "x402/payment": memoPayment });
+    }
+
+    it("never says nothing was charged beside a carried payment: [x402] off", async () => {
+        const memo = await carried(() => ({ off: true }), true);
+        // With [x402] off Payments still needs the terms, so the memo makes no paid retry
+        expect(memo.r.text).toBe(paidUnreachable(memoId, fromStep(memoId)));
+        expect(memo.r.structured).toEqual({ message: memo.r.text, orderId: memoId });
+        expect(memo.s.payments.orders).toEqual([]);
+    });
+
     it.each([
-        ["[x402] off", () => ({ off: true }), true],
         [
             "terms off",
             () => ({ payments: testPayments(undefined, { terms: { enabled: false } }) }),
@@ -1858,28 +1887,8 @@ describe("bugnet_start with x402", () => {
         ],
     ] as const)(
         "never says nothing was charged beside a carried payment: %s",
-        async (name, o, secrets) => {
-            const call = async (meta: Record<string, unknown>) => {
-                const s = await x402Setup(o());
-                const quote = secrets ? withSecrets(s.deps) : signed(s.deps);
-                const r = await callTool(s.client, "bugnet_start", x402Args(quote), { meta });
-                return { r, s };
-            };
-            const plain = await call({});
-            expect(plain.r.text).toMatch(/othing was charged/);
-            expect(plain.s.payments.orders).toEqual([]);
-            const bare = await call({ "x402/payment": { x402Version: 2 } });
-            expect(bare.r.text).toBe(startUnconfirmed);
-            expect(bare.r.structured).toEqual({});
-            expect(bare.s.payments.orders).toEqual([]);
-            const memo = await call({ "x402/payment": memoPayment });
-            if (name === "[x402] off") {
-                // With [x402] off Payments still needs the terms, so the memo makes no paid retry
-                expect(memo.r.text).toBe(paidUnreachable(memoId, fromStep(memoId)));
-                expect(memo.r.structured).toEqual({ message: memo.r.text, orderId: memoId });
-                expect(memo.s.payments.orders).toEqual([]);
-                return;
-            }
+        async (_name, o, secrets) => {
+            const memo = await carried(o, secrets);
             // A payment whose memo names an order skips every local check for Payments' answer
             expect(memo.s.payments.orders).toEqual([{ orderId: memoId, payment: memoPayment }]);
             expect(memo.s.seen.checks).toEqual([]);

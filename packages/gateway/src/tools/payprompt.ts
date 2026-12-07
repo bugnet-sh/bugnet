@@ -102,6 +102,7 @@ function trustUrlPrompts(server: McpServer): void {
 
 function showPrompt(ctx: ServerContext, order: AwaitingPayment, id: string, message: string): void {
     // The answer goes to another stateless call, so only the payment itself is waited on
+    // eslint-disable-next-line test-honesty/no-empty-catch -- the order watch goes on without it
     ctx.mcpReq
         .send({
             method: "elicitation/create",

@@ -27,6 +27,7 @@ out, and what a pull request needs. What Bugnet is and how people install it is 
 | `eval/x402`                       | The x402 eval: 20-repo harness, user simulator, transcript judge and the held-out interval check       |
 | `config`                          | `example.toml` with every setting, `dev.toml` for a local run                                          |
 | `deploy`                          | The systemd units for the gateway and its daily x402 crawl, and `release.sh`, which builds a release   |
+| `eslint`                          | The `test-honesty` ESLint plugin, which fails tests that pass or fail for the wrong reason             |
 
 The gateway is a stateless TypeScript MCP server. It checks quotes, asks the Payments service for
 an order, calls the router (Bugnet's backend, which places and drives sandboxes) over Connect, and

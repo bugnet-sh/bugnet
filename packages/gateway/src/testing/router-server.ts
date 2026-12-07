@@ -48,9 +48,14 @@ export async function startRouterServer(impl: RouterImpl): Promise<TestRouterSer
 }
 
 // A handler that answers only when the call is cancelled, recording that it was
-export function stall(cancelled: string[], name: string): () => Promise<never> {
+export function stall(
+    cancelled: string[],
+    name: string,
+    reached: () => void = () => {},
+): () => Promise<never> {
     return (...a: unknown[]) =>
         new Promise<never>((_, reject) => {
+            reached();
             const ctx = a[1] as { signal: AbortSignal };
             ctx.signal.addEventListener("abort", () => {
                 cancelled.push(name);

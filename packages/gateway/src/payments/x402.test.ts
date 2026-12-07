@@ -177,9 +177,9 @@ describe("HttpPayments x402 routes", () => {
     });
 
     it.each([
-        [400, { status: "refused", reason: "bad_request" }],
-        [401, {}],
-    ])("maps a configure %i to a refusal", async (status, body) => {
+        [400, { status: "refused", reason: "bad_request" }, "bad_request"],
+        [401, {}, "unauthorized"],
+    ])("maps a configure %i to a refusal", async (status, body, reason) => {
         const s = await serve(() => ({ status, body }));
         const r = await new HttpPayments(s.url, "tok").x402Configure(
             "ab",
@@ -187,10 +187,7 @@ describe("HttpPayments x402 routes", () => {
             "req_configure_0003",
             signal(),
         );
-        expect(r).toEqual({
-            status: "refused",
-            reason: status === 400 ? "bad_request" : "unauthorized",
-        });
+        expect(r).toEqual({ status: "refused", reason });
     });
 
     it("answers a configure 503 as unavailable", async () => {

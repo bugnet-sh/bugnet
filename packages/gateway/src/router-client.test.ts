@@ -1,6 +1,6 @@
-import { Code, ConnectError } from "@connectrpc/connect";
+import { Code, ConnectError, type Interceptor } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     ExtendPlacementResponseSchema,
     GetPlacementResponseSchema,
@@ -9,7 +9,7 @@ import {
 } from "./gen/bugnet/router/v1/router_pb.ts";
 import { checkSettings, parseSettings } from "./config.ts";
 import { createRouterClient, type RouterClient } from "./router.ts";
-import { withToolCall } from "./request.ts";
+import { toolCallSignal, withToolCall } from "./request.ts";
 import {
     callTool,
     connectTools,
@@ -19,18 +19,27 @@ import {
     testHandle,
     type RouterImpl,
 } from "./testing/harness.ts";
-import { stall, startRouterServer } from "./testing/router-server.ts";
+import { stall, startRouterServer, type TestRouterServer } from "./testing/router-server.ts";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
+    vi.useRealTimers();
     for (const c of cleanups.splice(0).reverse()) await c();
 });
 
-async function routerAt(impl: RouterImpl, timeout: string): Promise<RouterClient> {
+async function serverAt(
+    impl: RouterImpl,
+    timeout: string,
+    interceptors: Interceptor[] = [],
+): Promise<{ router: RouterClient; server: TestRouterServer }> {
     const server = await startRouterServer(impl);
     cleanups.push(() => server.close());
     const config = testConfig(`[router]\nurl = "${server.url}"\ntimeout = "${timeout}"`);
-    return createRouterClient(config);
+    return { router: createRouterClient(config, interceptors), server };
+}
+
+async function routerAt(impl: RouterImpl, timeout: string): Promise<RouterClient> {
+    return (await serverAt(impl, timeout)).router;
 }
 
 // Settles p, or fails once ms pass, so a hung call fails fast instead of at the test timeout
@@ -49,17 +58,17 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T> {
 describe("router client deadline", () => {
     it("ends a call that sets no deadline at router.timeout", async () => {
         const cancelled: string[] = [];
-        const router = await routerAt(
+        const { router, server } = await serverAt(
             { createPreview: stall(cancelled, "createPreview") },
             "200ms",
         );
-        const started = Date.now();
         const err = await within(
             router.createPreview({ handle: testHandle, port: 3000 }).catch((e: unknown) => e),
             2000,
         );
         expect(ConnectError.from(err).code).toBe(Code.DeadlineExceeded);
-        expect(Date.now() - started).toBeLessThan(1500);
+        // The deadline the call carried is router.timeout, the only one it had
+        expect(server.calls.map((c) => c.header.get("connect-timeout-ms"))).toEqual(["200"]);
     });
 
     it("turns a stalled router into a tool error well inside 45 s", async () => {
@@ -78,14 +87,41 @@ describe("router client deadline", () => {
 
     it("ends every tool call within limits.tool_budget, whatever the router does", async () => {
         const cancelled: string[] = [];
-        const router = await routerAt({ getPlacement: stall(cancelled, "getPlacement") }, "30s");
+        const tools: AbortSignal[] = [];
+        let reached = () => {};
+        const inFlight = new Promise<void>((resolve) => {
+            reached = resolve;
+        });
+        const seeTool: Interceptor = (next) => (req) => {
+            const tool = toolCallSignal();
+            if (tool) tools.push(tool);
+            return next(req);
+        };
+        const { router } = await serverAt(
+            { getPlacement: stall(cancelled, "getPlacement", reached) },
+            "30s",
+            [seeTool],
+        );
         const config = testConfig('[limits]\ntool_budget = "300ms"\nmax_wait_seconds = 1');
         const client = await connectTools(testDeps({ router, config }));
-        const started = Date.now();
-        const r = await within(callTool(client, "bugnet_status", { handle: testHandle }), 3000);
+        // Only the timers fake, so the tool time limit runs on the test's clock and I/O stays real
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const call = callTool(client, "bugnet_status", { handle: testHandle });
+        await inFlight;
+        expect(tools).toHaveLength(1);
+        vi.advanceTimersByTime(299);
+        expect(tools[0]!.aborted).toBe(false);
+        vi.advanceTimersByTime(1);
+        // The tool call's own limit ended the router call at 300 ms, not the router's 30 s deadline
+        expect(tools[0]!.aborted).toBe(true);
+        expect(tools[0]!.reason).toMatchObject({
+            code: Code.DeadlineExceeded,
+            rawMessage: "tool time limit",
+        });
+        vi.useRealTimers();
+        const r = await within(call, 3000);
         expect(r.isError).toBe(true);
         expect(r.text).toMatch(/timed out/);
-        expect(Date.now() - started).toBeLessThan(2000);
     });
 
     it("lets a call set a longer deadline of its own", async () => {
@@ -147,7 +183,14 @@ describe("router client deadline", () => {
 describe("router client cancellation", () => {
     it("cancels the router call when the client cancels the tool call", async () => {
         const cancelled: string[] = [];
-        const router = await routerAt({ createPreview: stall(cancelled, "createPreview") }, "20s");
+        let reached = () => {};
+        const inFlight = new Promise<void>((resolve) => {
+            reached = resolve;
+        });
+        const router = await routerAt(
+            { createPreview: stall(cancelled, "createPreview", reached) },
+            "20s",
+        );
         const client = await connectTools(testDeps({ router }));
         const stop = new AbortController();
         const call = client
@@ -156,7 +199,7 @@ describe("router client cancellation", () => {
                 { signal: stop.signal },
             )
             .catch(() => undefined);
-        await new Promise((r) => setTimeout(r, 200));
+        await inFlight;
         stop.abort();
         await call;
         await expect.poll(() => cancelled, { timeout: 1000 }).toEqual(["createPreview"]);
@@ -164,7 +207,10 @@ describe("router client cancellation", () => {
 });
 
 describe("router calls after the tool call ended", () => {
-    it.each([true, false])("never reach the router, first call %s", async (first) => {
+    it.each([
+        { first: true, reached: 0 },
+        { first: false, reached: 1 },
+    ])("never reach the router, first call $first", async ({ first, reached }) => {
         let ran = 0;
         const router = await routerAt(
             {
@@ -172,6 +218,7 @@ describe("router calls after the tool call ended", () => {
                     ran += 1;
                     return create(ExtendPlacementResponseSchema, { placement: placement() });
                 },
+                getPlacement: () => create(GetPlacementResponseSchema, { placement: placement() }),
             },
             "5s",
         );
@@ -186,8 +233,9 @@ describe("router calls after the tool call ended", () => {
                     .catch((e: unknown) => errors.push(ConnectError.from(e).code));
             }
         });
-        await new Promise((r) => setTimeout(r, 200));
-        expect(ran).toBe(first ? 0 : 1);
+        // A later call on the same connection is answered only after any earlier one arrived
+        await router.getPlacement({ handle: testHandle });
+        expect(ran).toBe(reached);
         expect(errors).toEqual([
             Code.DeadlineExceeded,
             Code.DeadlineExceeded,

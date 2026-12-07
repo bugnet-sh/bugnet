@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, connect, type AddressInfo, type Server, type Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     ipv6,
     parseProxyHeader,
@@ -219,6 +219,7 @@ describe("headers from a real HAProxy", () => {
 describe("reading the header from a socket", () => {
     const servers: Server[] = [];
     afterEach(async () => {
+        vi.useRealTimers();
         for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
     });
 
@@ -231,12 +232,15 @@ describe("reading the header from a socket", () => {
     async function receive(
         send: (c: Socket) => Promise<void>,
         opts = { timeoutMs: 500, maxBytes: max },
+        reading: () => void = () => {},
     ): Promise<Received> {
         let done: (r: Received) => void = () => {};
         const result = new Promise<Received>((r) => (done = r));
         const server = createServer((sock) => {
             sock.on("error", () => {});
-            readProxyHeader(sock, opts).then(
+            const read = readProxyHeader(sock, opts);
+            reading();
+            read.then(
                 (header) => {
                     const chunks: Buffer[] = [];
                     sock.on("data", (c: Buffer) => chunks.push(c));
@@ -289,15 +293,28 @@ describe("reading the header from a socket", () => {
     });
 
     it("gives up on a header that never completes", async () => {
-        const started = Date.now();
-        const r = await receive(
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        let reading = () => {};
+        const armed = new Promise<void>((resolve) => {
+            reading = resolve;
+        });
+        let ended = false;
+        const received = receive(
             async (c) => {
                 c.write(tcp4.subarray(0, 20));
             },
             { timeoutMs: 150, maxBytes: max },
-        );
+            reading,
+        ).finally(() => {
+            ended = true;
+        });
+        await armed;
+        await vi.advanceTimersByTimeAsync(149);
+        expect(ended).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ended).toBe(true);
+        const r = await received;
         expect(r.error?.message).toMatch(/within 150 ms/);
-        expect(Date.now() - started).toBeLessThan(2000);
     });
 
     it("refuses a connection that closes inside the header", async () => {

@@ -13,6 +13,7 @@ import { fromRouter, safeMessage, setProviderNames } from "./router.ts";
 import { cleanText, looksLikeText, tail } from "./sanitize.ts";
 import vectors from "./testing/sanitize-vectors.json" with { type: "json" };
 import { x402Vector } from "./testing/vectors.ts";
+import { growth } from "./testing/growth.ts";
 import { secretLooking } from "./tools/jobs.ts";
 import { recommend } from "./tools/quote.ts";
 import type { QuotedPackage } from "./quote.ts";
@@ -24,11 +25,11 @@ describe("sanitize", () => {
     });
 
     it("cleans hostile input in linear time", () => {
-        const raw = ("x" + "\u0301".repeat(50) + "\r\u200b\udb40\udc41").repeat(20_000);
-        const started = performance.now();
-        const clean = cleanText(raw);
-        expect(performance.now() - started).toBeLessThan(2_000);
-        expect(clean).not.toMatch(/[\u200b\r]/);
+        const hostile = (n: number) =>
+            ("x" + "\u0301".repeat(50) + "\r\u200b\udb40\udc41").repeat(n);
+        // Linear work takes 16 times as long on 16 times the input, quadratic work 256 times
+        expect(growth(hostile, cleanText, 20_000, 16)).toBeLessThan(64);
+        expect(cleanText(hostile(20_000))).not.toMatch(/[\u200b\r]/);
     });
 
     it("keeps the last bytes on a line boundary", () => {

@@ -351,7 +351,7 @@ export function testConfig(toml = ""): Config {
 
 export interface TestX402Answers {
     terms?: () => Promise<X402Terms>;
-    account?: (handleSha256: string) => Promise<X402AccountAnswer>;
+    account?: (handleSha256: string, signal: AbortSignal) => Promise<X402AccountAnswer>;
     configure?: (
         handleSha256: string,
         setup: X402Setup,
@@ -406,7 +406,8 @@ export function testPayments(
         configures,
         dev,
         x402Terms: (signal) => (x402.terms ? x402.terms() : dev.x402Terms(signal)),
-        x402Account: (h, signal) => (x402.account ? x402.account(h) : dev.x402Account(h, signal)),
+        x402Account: (h, signal) =>
+            x402.account ? x402.account(h, signal) : dev.x402Account(h, signal),
         async x402Configure(handleSha256, setup, requestId, signal) {
             configures.push({ handleSha256, setup, requestId });
             return x402.configure
@@ -543,12 +544,15 @@ export interface FakeX402Fetch {
         headers: Record<string, string>;
         body: string | undefined;
     }[];
+    // Each hung request, with the reason its abort gave
+    readonly hung: { url: string; reason: unknown }[];
     maxInFlight(): number;
 }
 
 // Answers by exact URL, an unknown URL is a 404, and a hang or delay ends early on abort
 export function fakeX402Fetch(routes: Record<string, FakeAnswer>): FakeX402Fetch {
     const calls: FakeX402Fetch["calls"] = [];
+    const hung: FakeX402Fetch["hung"] = [];
     let inFlight = 0;
     let most = 0;
     const wait = (ms: number | null, signal: AbortSignal) =>
@@ -576,7 +580,13 @@ export function fakeX402Fetch(routes: Record<string, FakeAnswer>): FakeX402Fetch
         most = Math.max(most, inFlight);
         try {
             const answer = routes[url];
-            if (answer === "hang") return await wait(null, init.signal).then(() => new Response());
+            if (answer === "hang") {
+                await wait(null, init.signal).catch((reason: unknown) => {
+                    hung.push({ url, reason });
+                    throw reason;
+                });
+                return new Response();
+            }
             if (answer === undefined) return new Response("not found", { status: 404 });
             if (answer.delayMs) await wait(answer.delayMs, init.signal);
             const body =
@@ -593,6 +603,7 @@ export function fakeX402Fetch(routes: Record<string, FakeAnswer>): FakeX402Fetch
     return {
         fetch: createSafeFetcher({ timeoutMs: 30_000, rawFetch }),
         calls,
+        hung,
         maxInFlight: () => most,
     };
 }

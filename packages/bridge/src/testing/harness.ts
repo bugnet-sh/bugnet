@@ -446,3 +446,21 @@ export function devPay(
         ...over,
     };
 }
+
+// Returns a waiter that settles when a call next finds an order held by another call's pay
+export function holdWaits(orders: PaidOrders): () => Promise<void> {
+    const waiters: (() => void)[] = [];
+    const seen =
+        (held: (orderId: string) => Promise<unknown> | undefined) =>
+        (orderId: string): Promise<unknown> | undefined => {
+            const flight = held(orderId);
+            if (flight !== undefined) for (const wake of waiters.splice(0)) wake();
+            return flight;
+        };
+    orders.flight = seen(orders.flight.bind(orders));
+    orders.busy = seen(orders.busy.bind(orders));
+    return () => new Promise((resolve) => waiters.push(resolve));
+}
+
+// Settles once every promise job queued so far has run, all that in-process work waits on
+export const drained = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));

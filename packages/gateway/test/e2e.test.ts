@@ -61,10 +61,9 @@ describe.skipIf(!url)("gateway end to end", () => {
         expect(JSON.stringify(quote)).not.toMatch(/inputs_?sha256/i);
         expect(Array.isArray(quote.reasons) && Array.isArray(quote.warnings)).toBe(true);
         // A router without the estimator gives no floor, so no fit and no recommendation
-        if (quote.floor === null) {
-            expect(quote.recommended).toBeNull();
-            expect(quote.packages.every((p) => p.fits === null)).toBe(true);
-        }
+        const sized = quote.floor !== null;
+        expect(quote.packages.map((p) => p.fits !== null)).toEqual(quote.packages.map(() => sized));
+        expect(sized || quote.recommended === null).toBe(true);
         // Packages come cheapest first, and the run needs one that outlasts the whole suite
         const open = quote.packages.filter((p) => p.available);
         const chosen =

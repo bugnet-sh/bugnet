@@ -47,6 +47,7 @@ import {
     workflowSecrets,
     type TextContext,
 } from "./scan.ts";
+import { growth } from "../testing/growth.ts";
 
 // This thread's CPU time, so a busy machine does not count against a budget meant for the regexes
 function cpuMs(f: () => unknown): number {
@@ -494,18 +495,19 @@ describe("repo rules", () => {
     });
 
     it("stays linear on repeated dependency lists", () => {
-        const kib = 256 * 1024;
-        const inputs = [
-            "[project]\n" + "dependencies = [\n".repeat(kib / 17),
-            "install_requires=[".repeat(kib / 18),
-            `extras_require={${"[".repeat(kib)}`,
+        const inputs = (size: number) => [
+            "[project]\n" + "dependencies = [\n".repeat(Math.floor(size / 17)),
+            "install_requires=[".repeat(Math.floor(size / 18)),
+            `extras_require={${"[".repeat(size)}`,
         ];
-        for (const text of inputs) {
-            const started = performance.now();
-            pyprojectDependencies(text);
-            setupPyDependencies(text);
-            expect(performance.now() - started).toBeLessThan(500);
-        }
+        const parse = (texts: string[]) => {
+            for (const text of texts) {
+                pyprojectDependencies(text);
+                setupPyDependencies(text);
+            }
+        };
+        // Linear work takes 16 times as long on 16 times the input, quadratic work 256 times
+        expect(growth(inputs, parse, 1024 * 1024, 16)).toBeLessThan(64);
     });
 
     it("lookalike_name leaves an old repo with a plain shared name alone", () => {

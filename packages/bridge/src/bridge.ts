@@ -249,6 +249,7 @@ function progressFor(ctx: ServerContext): {
     const note = (message: string) => {
         if (token === undefined) return;
         count += 1;
+        // eslint-disable-next-line test-honesty/no-empty-catch -- a progress note is best effort
         ctx.mcpReq
             .notify({
                 method: "notifications/progress",
@@ -550,6 +551,7 @@ export function buildBridgeServer(deps: BridgeDeps): Server {
                 const pause =
                     pay.sleep ??
                     ((ms: number, s: AbortSignal) => sleepFor(ms, undefined, { signal: s }));
+                // eslint-disable-next-line test-honesty/no-empty-catch -- a cut pause opens no page
                 pause(promptOpenMs, AbortSignal.any([done.signal, answered.signal])).then(
                     () => openPage(pay, paid),
                     () => {},

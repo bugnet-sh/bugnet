@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSafeFetcher, type RawFetch, type Resolve } from "../assess/fetch.ts";
 import type { X402ServicePin } from "../payments/port.ts";
 import {
@@ -9,6 +9,7 @@ import {
     testTerms,
     x402Fixture,
 } from "../testing/harness.ts";
+import { armedTimeouts, endedAfter } from "../testing/timeouts.ts";
 import { base58Encode } from "./lines.ts";
 import {
     chooseAccept,
@@ -248,6 +249,10 @@ function setup(toml: string, raw: RawFetch) {
 
 const sig = () => new AbortController().signal;
 
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
 describe("createProber", () => {
     it("a 402 with a v2 header pins the probe with the chosen entry unmodified", async () => {
         const { prober } = setup("", async () => answer402());
@@ -335,22 +340,29 @@ describe("createProber", () => {
     });
 
     it("it waits at most probe_timeout", async () => {
+        const armed = armedTimeouts();
+        let ended: unknown;
         const { prober } = setup(
             'probe_timeout = "500ms"',
             (_url, init) =>
                 new Promise((_resolve, reject) => {
-                    init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                    init.signal.addEventListener("abort", () => {
+                        ended = init.signal.reason;
+                        reject(init.signal.reason);
+                    });
                 }),
         );
-        const t0 = Date.now();
         expect(await prober.probe(target, terms, sig())).toMatchObject({
             ok: false,
             failure: "unreachable",
         });
-        expect(Date.now() - t0).toBeLessThan(1500);
+        // The fetch ended on probe_timeout, not on the fetcher's own 5 s limit
+        expect(endedAfter(armed, ended)).toBe(500);
     });
 
     it("a valid header with a body that never ends is unreachable at probe_timeout", async () => {
+        const armed = armedTimeouts();
+        let ended: unknown;
         const { prober } = setup('probe_timeout = "500ms"', async (_url, init) =>
             answer402(
                 undefined,
@@ -358,17 +370,20 @@ describe("createProber", () => {
                 new ReadableStream<Uint8Array>({
                     pull: () =>
                         new Promise((_resolve, reject) => {
-                            init.signal.addEventListener("abort", () => reject(init.signal.reason));
+                            init.signal.addEventListener("abort", () => {
+                                ended = init.signal.reason;
+                                reject(init.signal.reason);
+                            });
                         }),
                 }) as unknown as string,
             ),
         );
-        const t0 = Date.now();
         expect(await prober.probe(target, terms, sig())).toMatchObject({
             ok: false,
             failure: "unreachable",
         });
-        expect(Date.now() - t0).toBeLessThan(1500);
+        // The body read ended on probe_timeout, not on the fetcher's own 5 s limit
+        expect(endedAfter(armed, ended)).toBe(500);
     });
 
     it("it reads at most probe_max_bytes and decides from the header", async () => {
@@ -549,25 +564,30 @@ interface RecordedProbe {
 const probeRows = x402Fixture("probes.json") as RecordedProbe[];
 
 describe("recorded probes", () => {
-    it.each(probeRows.map((r) => [r.url, r] as const))("%s", async (_url, row) => {
+    const probeOf = (row: RecordedProbe) => {
         const { prober } = setup(
             "",
             async () => new Response(row.body, { status: row.status, headers: row.headers }),
         );
-        const p = await prober.probe(
+        return prober.probe(
             { method: "GET", url: row.url, indexMatch: false },
             testTerms(),
             AbortSignal.timeout(5_000),
         );
-        if (row.expect === "ok") {
-            expect(p).toMatchObject({
-                ok: true,
-                pinnedFrom: "probe",
-                priceMicros: row.priceMicros,
-            });
-        } else {
-            expect(p).toEqual({ ok: false, at, failure: row.expect });
-        }
+    };
+    const rowsOf = (ok: boolean) =>
+        probeRows.filter((r) => (r.expect === "ok") === ok).map((r) => [r.url, r] as const);
+
+    it.each(rowsOf(true))("%s", async (_url, row) => {
+        expect(await probeOf(row)).toMatchObject({
+            ok: true,
+            pinnedFrom: "probe",
+            priceMicros: row.priceMicros,
+        });
+    });
+
+    it.each(rowsOf(false))("%s", async (_url, row) => {
+        expect(await probeOf(row)).toEqual({ ok: false, at, failure: row.expect });
     });
 
     it("holds every failure of the S 5.1 table", () => {

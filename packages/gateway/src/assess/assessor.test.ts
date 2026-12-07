@@ -247,13 +247,28 @@ describe("assessor over GitHub", () => {
     });
 
     it("runs a bounded number of reads at once and turns the overflow away", async () => {
-        const release: (() => void)[] = [];
+        // Each read waits for its own release, and says when it has started
+        const reads = Array.from({ length: 3 }, () => {
+            let start = () => {};
+            const started = new Promise<void>((resolve) => {
+                start = resolve;
+            });
+            let release = () => {};
+            const released = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            return { start, started, release, released };
+        });
+        let next = 0;
         let active = 0;
         let peak = 0;
         const fetch: Fetcher = async (url) => {
+            const read = reads[next++];
+            if (read === undefined) throw new Error(`a read past the three expected: ${url}`);
             active++;
             peak = Math.max(peak, active);
-            await new Promise<void>((resolve) => release.push(resolve));
+            read.start();
+            await read.released;
             active--;
             return { status: 404, url, headers: {}, body: new Uint8Array(), truncated: false };
         };
@@ -269,11 +284,13 @@ describe("assessor over GitHub", () => {
         const busy = await a.assess({ source: "https://github.com/acme/d" }, signal());
         expect(busy.risk.findings).toMatchObject([{ id: "assess_busy" }]);
         expect(busy.recommendation).toBe("sandbox_recommended");
-        while (release.length > 0 || active > 0) {
-            release.shift()?.();
-            await new Promise((r) => setTimeout(r, 1));
+        // The queued run reads only once a running one is released
+        for (const read of reads) {
+            await read.started;
+            read.release();
         }
         const done = await Promise.all(runs);
+        expect(active).toBe(0);
         expect(done.map((d) => d.risk.findings[0]?.id)).toEqual([
             "github_not_found",
             "github_not_found",

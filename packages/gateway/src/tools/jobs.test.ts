@@ -214,15 +214,15 @@ describe("bugnet_exec", () => {
             }),
         });
         const client = await connectTools(deps);
-        const started = Date.now();
         const r = await callTool(client, "bugnet_exec", {
             handle: testHandle,
             cmd: "make deploy",
             waitSeconds: 1,
             requestId: "deploy-1",
         });
-        expect(Date.now() - started).toBeLessThan(3_000);
         expect(asked).toHaveLength(2);
+        // The stalled retry ends at its deadline, which is what the 40 s plan had left after 38.5 s
+        expect(asked[1]).toBeGreaterThan(0);
         expect(asked[1]).toBeLessThanOrEqual(1_500);
         expect(r.text).toBe(
             "exec: Bugnet did not confirm the command started in time, so it may be running. " +
@@ -254,20 +254,24 @@ describe("bugnet_exec", () => {
     });
 
     it("ends a stalled first attempt inside the tool call's plan", async () => {
+        const asked: number[] = [];
         const deps = testDeps({
             config: testConfig('[limits]\ntool_budget = "5s"\nmax_wait_seconds = 1'),
             now: Date.now,
             router: fakeRouter({
                 exec: async (_req, ctx) => {
+                    asked.push(ctx.timeoutMs() ?? Infinity);
                     await new Promise((r) => ctx.signal.addEventListener("abort", r));
                     throw routerError(Code.DeadlineExceeded);
                 },
             }),
         });
         const client = await connectTools(deps);
-        const started = Date.now();
         const r = await callTool(client, "bugnet_exec", { handle: testHandle, cmd: "make" });
-        expect(Date.now() - started).toBeLessThan(2_500);
+        // The stalled attempt ends at its deadline, the 1 s a 5 s budget leaves past its reserve
+        expect(asked).toHaveLength(1);
+        expect(asked[0]).toBeGreaterThan(0);
+        expect(asked[0]).toBeLessThanOrEqual(1_000);
         expect(r.text).toMatch(/^exec: Bugnet did not confirm the command started in time/);
     });
 
